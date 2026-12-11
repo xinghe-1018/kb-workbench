@@ -1,5 +1,9 @@
 # 知识库工作台 · KB Workbench
 
+[![npm](https://img.shields.io/npm/v/kb-workbench?color=6b4f2a&label=npm)](https://www.npmjs.com/package/kb-workbench)
+[![npm downloads](https://img.shields.io/npm/dm/kb-workbench?color=6b4f2a)](https://www.npmjs.com/package/kb-workbench)
+[![GitHub release](https://img.shields.io/github/v/release/xinghe-1018/kb-workbench?label=release)](https://github.com/xinghe-1018/kb-workbench/releases)
+
 一个 Obsidian 插件：把「搜索、新建、收藏、任务、统计、体检、日历、速记」等十几件日常小事收进**一个工作台视图**，替代一屏散落的侧边栏面板。
 
 - **零网络请求**：插件内没有 `requestUrl` / `fetch`，不联网、不上传、不统计。
@@ -9,10 +13,15 @@
 
 ## 安装
 
-社区市场尚未上架，手动安装：
+社区市场尚未上架。产物就是三个文件：`main.js`、`manifest.json`、`styles.css`，三种取法任选：
+
+- **npm**：`npm pack kb-workbench` 得到 `kb-workbench-1.0.33.tgz`，解包后拷三个文件（`npm i kb-workbench` 也行，文件在 `node_modules/kb-workbench/`）
+- **GitHub Release**：<https://github.com/xinghe-1018/kb-workbench/releases> —— 每个版本都挂了三件套附件
+- **源码**：`git clone https://github.com/xinghe-1018/kb-workbench.git`
+
+拷进笔记库：
 
 ```bash
-git clone https://github.com/xinghe-1018/kb-workbench.git
 mkdir -p "<你的笔记库>/.obsidian/plugins/kb-workbench"
 cp main.js styles.css manifest.json "<你的笔记库>/.obsidian/plugins/kb-workbench/"
 ```
