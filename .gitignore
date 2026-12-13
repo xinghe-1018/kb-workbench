@@ -23,3 +23,9 @@ node_modules/
 # 开发期探针脚本（含本机绝对路径）
 test/probe-*.js
 test/scan-*.js
+
+# AOCI 认知层与本地探针产物（2026-12-13）
+.aoci/
+aoci*.txt
+zz-*.tmp
+package.json
