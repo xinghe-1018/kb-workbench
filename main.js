@@ -2468,6 +2468,249 @@ class GestureController {
   }
 }
 
+/* ================================================================ 渲染调度
+   Phase 3：整版重建（render）、局部刷新（refreshCard / _refreshCardNow）、
+   光斑跟随、卡滚动位置与 ★ 点亮同步的边界收进来 ——
+   「整版重建」只有 render 一条路，「就地更新」只有 refreshCard / syncStars 两条路，
+   不要再混着写（以前混着写就长出过"闪一下回到最上面"和"点一次月历淡入一遍"）。
+   渲染态（rendering / pendingRender / hasRendered / cardIndex / inputEl /
+   narrowPane / stackRow / jumpToSearch / searchCardEl / spotRaf / spotCard /
+   _tasksShared）仍留在 view：GestureController、onOpen/onClose 与测试直接读写它们，
+   调度器一律经 this.view 访问；对外签名留在 view 的薄委托上，调用方无需改。
+   代码里的 `__VIEW__` 标记是给 .archify/verify-phase3.cjs 做逐字节比对的。 */
+class RenderScheduler {
+  constructor(view) {
+    this.view = view;
+    this._cardChain = Promise.resolve();
+  }
+
+  /* ---------- 光斑跟随（只改一张卡的两个 CSS 变量，rAF 节流） ---------- */
+  spotLeave() {
+    if (this.view.spotCard && this.view.spotCard.isConnected) this.view.spotCard.removeClass('is-spot');
+    this.view.spotCard = null;
+  }
+
+  spotMove(ev) {
+    if (!this.view.plugin.settings.hoverFx) return;
+    // 手势期间必须停：这个回调每帧读一次 getBoundingClientRect（强制同步布局），
+    // 正拖着卡时它就是把帧率拖下去的那笔额外开销
+    if (this.view.gesture || this.view.spotRaf) return;
+    const t = ev.target;
+    const card = t && t.closest ? t.closest('.kbwb-card') : null;
+    if (!card) return;
+    const x = ev.clientX, y = ev.clientY;
+    this.view.spotRaf = requestAnimationFrame(() => {
+      this.view.spotRaf = 0;
+      if (!card.isConnected) return;
+      const r = card.getBoundingClientRect();
+      card.style.setProperty('--mx', (x - r.left) + 'px');
+      card.style.setProperty('--my', (y - r.top) + 'px');
+      if (this.view.spotCard !== card) {
+        if (this.view.spotCard && this.view.spotCard.isConnected) this.view.spotCard.removeClass('is-spot');
+        card.addClass('is-spot');
+        this.view.spotCard = card;
+      }
+    });
+  }
+
+  /* ---------- 渲染主流程 ---------- */
+  async render() {
+    if (this.view.rendering) { this.view.pendingRender = true; return; }
+    // 拖动/缩放进行中不重建 DOM：否则正在拖的元素会被换掉，松手时写回旧坐标（"回到原位"的成因）
+    if (this.view.gesture) { this.view.pendingRender = true; return; }
+    this.view.rendering = true;
+    const keepFocus = !!this.view.inputEl && document.activeElement === this.view.inputEl;
+    const host = this.view.contentEl;
+    const scrollTop = host.scrollTop;
+
+    try {
+      do {
+        this.view.pendingRender = false;
+        // 手势可能在上一轮构建的 await 期间开始：此时不能换掉容器内容，
+        // 否则正在拖的节点被销毁，松手就"回到原位"
+        if (this.view.gesture) { this.view.pendingRender = true; break; }
+        // 设置里改了最小宽/高，或视图被搬到别处（onOpen 之外也要跟一次）：幂等，很便宜
+        this.view.applyMinSize();
+        // 入场动效只在第一次渲染播放，之后的自动刷新不再闪
+        if (this.view.hasRendered) host.removeClass('kbwb-animate');
+        else { host.addClass('kbwb-animate'); this.view.hasRendered = true; }
+        host.toggleClass('kbwb-no-fx', !this.view.plugin.settings.hoverFx);
+        this.view.cardIndex = 0;
+        this.view.inputEl = null;
+        // 侧栏窄到一定程度时，横向自由摆放没有意义：显示层退化成单列
+        const paneW = (this.view.contentEl.clientWidth || (window.innerWidth || 900));
+        this.view.narrowPane = paneW < 420;
+        this.view.stackRow = 1;
+        this.view.plugin.applyFonts(this.view.containerEl);
+        // 关键：先建到游离容器里，最后一次同步换入。
+        // 直接 host.empty() 会让滚动高度瞬间塌成 0 → 浏览器把 scrollTop 夹到顶，
+        // 构建又要 await 若干次读盘 → 用户看到"闪一下回到最上面"
+        // （点收藏/置顶、勾任务、60s 自动刷新全中招）。
+        const stage = document.createElement('div');
+        // 记下每张卡自己的滚动位置，换入后原样还回去。
+        // 只还原面板 scrollTop 不够：长列表（任务/搜索/目录）滚在卡体自己身上，
+        // 整版重建会把它们全部归零 —— 用户看到的"勾完任务跳回列表最上面"就是这个。
+        const keepCardScroll = this.cardScrollMap();
+        this.view._tasksShared = null;   // 本轮渲染重新扫，任务卡与到期日历共用这一份结果
+        this.view.plugin._todosShared = null;   // 待办同理：月历红点与待办卡共用一份
+        this.view.buildHeader(stage);
+        const grid = stage.createDiv({ cls: 'kbwb-grid' });
+        let layout = this.view.plugin.layoutList();
+        // 窄栏是"按 DOM 顺序堆叠"的：把用户摆的行号翻译成 DOM 顺序，
+        // 否则在左侧栏里拖动换序完全看不出来（看起来像"拖了没反应"）
+        if (this.view.narrowPane) {
+          layout = layout.slice().sort((a, b) => (a.row - b.row) || (a.col - b.col));
+        }
+        for (const slot of layout) {
+          if (!slot.on) continue;
+          if (slot.collapsed) { this.view.buildCollapsedCard(grid, slot); continue; }
+          const unit = cardUnit(this.view, slot.id);
+          if (!unit) continue;
+          await unit.build(grid);
+        }
+        this.view.buildHiddenBar(grid);
+        // —— 换入：同一个同步块内摘旧插新，中间不触发绘制，滚动位置不动 ——
+        host.empty();
+        for (const k of Array.prototype.slice.call(stage.children || [])) host.appendChild(k);
+        this.restoreCardScroll(keepCardScroll);
+      } while (this.view.pendingRender);
+    } catch (err) {
+      console.error('[kb-workbench] 渲染失败', err);
+      host.createDiv({ cls: 'kbwb-error', text: '工作台渲染失败：' + (err && err.message ? err.message : err) });
+    } finally {
+      this.view.rendering = false;
+    }
+
+    if (this.view.inputEl) {
+      this.view.inputEl.value = this.view.searchText;
+      if (keepFocus) {
+        this.view.inputEl.focus();
+        const n = this.view.inputEl.value.length;
+        try { this.view.inputEl.setSelectionRange(n, n); } catch (e) { /* ignore */ }
+      }
+    }
+
+    if (this.view.jumpToSearch) {
+      // 点标签转搜索时不要还原滚动，否则看起来像"跳过去又弹回来"
+      this.view.jumpToSearch = false;
+      if (this.view.searchCardEl && typeof this.view.searchCardEl.scrollIntoView === 'function') {
+        try { this.view.searchCardEl.scrollIntoView({ block: 'start', behavior: 'auto' }); }
+        catch (e) { host.scrollTop = 0; }
+      } else {
+        host.scrollTop = 0;
+      }
+      if (this.view.inputEl) {
+        this.view.inputEl.focus();
+        const n = this.view.inputEl.value.length;
+        try { this.view.inputEl.setSelectionRange(n, n); } catch (e) { /* ignore */ }
+      }
+    } else if (scrollTop) {
+      host.scrollTop = scrollTop;
+    }
+  }
+
+  /* ---------- 卡体与滚动位置 ---------- */
+  /** 某张卡的卡体（长列表的滚动就发生在这里） */
+  cardBodyOf(modId) {
+    const grid = this.view.contentEl.find ? this.view.contentEl.find('.kbwb-grid') : null;
+    if (!grid) return null;
+    const card = Array.prototype.slice.call(grid.children || [])
+      .find((c) => c.dataset && c.dataset.mod === modId);
+    return card && card.find ? card.find('.kbwb-card-body') : null;
+  }
+
+  /** 重建前记下每张卡的滚动位置 */
+  cardScrollMap() {
+    const out = [];
+    const grid = this.view.contentEl.find ? this.view.contentEl.find('.kbwb-grid') : null;
+    if (!grid) return out;
+    for (const c of Array.prototype.slice.call(grid.children || [])) {
+      const id = c.dataset && c.dataset.mod;
+      const body = c.find ? c.find('.kbwb-card-body') : null;
+      if (id && body && body.scrollTop) out.push([id, body.scrollTop]);
+    }
+    return out;
+  }
+
+  restoreCardScroll(map) {
+    for (const pair of (map || [])) {
+      const body = this.cardBodyOf(pair[0]);
+      if (body) body.scrollTop = pair[1];
+    }
+  }
+
+  /** 其他卡里已渲染的行：★ 点亮态跟着收藏清单走 */
+  syncStars() {
+    const pins = this.view.plugin.pinnedPaths();
+    const rows = this.view.contentEl.findAll('.kbwb-item, .kbwb-res, .kbwb-fileleaf');
+    for (const row of rows) {
+      const p = row.dataset && row.dataset.path;
+      if (!p) continue;
+      const star = row.find('.kbwb-star');
+      if (!star) continue;
+      const on = pins.indexOf(p) >= 0;
+      star.toggleClass('is-on', on);
+      star.setAttr('title', on ? '取消收藏' : '收藏到工作台');
+    }
+  }
+
+  /** 只重建一张卡（串行：连点 ★ / 📌 时两次重建会互相把对方刚插好的节点摘掉） */
+  refreshCard(modId) {
+    const run = () => this._refreshCardNow(modId);
+    this._cardChain = (this._cardChain || Promise.resolve()).then(run, run);
+    return this._cardChain;
+  }
+
+  async _refreshCardNow(modId) {
+    const grid = this.view.contentEl.find ? this.view.contentEl.find('.kbwb-grid') : null;
+    if (!grid) return false;
+    const kids = Array.prototype.slice.call(grid.children || []);
+    const idx = kids.findIndex((c) => c.dataset && c.dataset.mod === modId);
+    if (idx < 0) return false;
+    const old = kids[idx];
+    // 这张卡自己的滚动位置（勾完一条任务、点完一次收藏都要保住）
+    const oldBody = old.find ? old.find('.kbwb-card-body') : null;
+    const keepTop = oldBody ? oldBody.scrollTop : 0;
+    const slot = this.view.plugin.slotOf(modId);
+    const stage = document.createElement('div');
+    this.view._tasksShared = null;   // 单卡重建 = 用户刚改过数据，必须重扫，不复用上一轮结果
+    this.view.plugin._todosShared = null;
+    try {
+      if (slot.collapsed) this.view.buildCollapsedCard(stage, slot);
+      else {
+        const unit = cardUnit(this.view, modId);
+        if (!unit) return false;
+        await unit.build(stage);
+      }
+    } catch (err) {
+      console.error('[kb-workbench] 单卡重建失败', modId, err);
+      return false;
+    }
+    const fresh = Array.prototype.slice.call(stage.children || [])
+      .find((c) => c.dataset && c.dataset.mod === modId);
+    if (!fresh) return false;
+    // 替换不是入场：新节点不许再播 kbwb-rise。
+    // （宿主首屏之后一直带 .kbwb-animate，只有下一次整版渲染才摘；而 card() 给每个新节点
+    //  写了 --i，于是点一次月历就把这张卡从 opacity:0 淡入一遍 = 用户看到的「闪一下」。）
+    fresh.addClass('kbwb-no-rise');
+    fresh.style.setProperty('--i', '0');
+    // 同帧换入：旧的还挂着时先插新的，再摘旧的，网格高度不塌
+    if (kids[idx + 1]) grid.insertBefore(fresh, kids[idx + 1]);
+    else grid.appendChild(fresh);
+    grid.removeChild(old);
+    if (keepTop) {
+      const nb = fresh.find ? fresh.find('.kbwb-card-body') : null;
+      if (nb) nb.scrollTop = keepTop;
+    }
+    this.view.cardIndex = (this.view.cardIndex || 0) + 1;
+    return true;
+  }
+}
+
+/**
+ * 工作台视图本体。渲染调度、手势、持久化分别由 RenderScheduler / GestureController /
+ * 下面的 WorkbenchPlugin 承担：view 只做编排与共享态（测试直接读写的就是这些）。
+ */
 class WorkbenchView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -2481,6 +2724,7 @@ class WorkbenchView extends ItemView {
     this._paneMin = new PaneMinController(this);
     this._tagMarquee = new TagMarqueeController(this);
     this._gesture = new GestureController(this);
+    this._renderer = new RenderScheduler(this);
   }
 
   getViewType() { return VIEW_TYPE; }
@@ -2497,10 +2741,8 @@ class WorkbenchView extends ItemView {
     await this.render();
   }
 
-  spotLeave() {
-    if (this.spotCard && this.spotCard.isConnected) this.spotCard.removeClass('is-spot');
-    this.spotCard = null;
-  }
+  /* ---------- 光斑跟随（实现与状态在 RenderScheduler，Phase 3 抽出） ---------- */
+  spotLeave() { return this._renderer.spotLeave(); }
 
   /* ---------- 面板最小尺寸 ----------
      实现与状态在 PaneMinController（上方，重构 Phase 1a 抽出）。
@@ -2514,28 +2756,7 @@ class WorkbenchView extends ItemView {
   watchPaneMin() { return this._paneMin.watchPaneMin(); }
   clearMinSize() { return this._paneMin.clearMinSize(); }
 
-  spotMove(ev) {
-    if (!this.plugin.settings.hoverFx) return;
-    // 手势期间必须停：这个回调每帧读一次 getBoundingClientRect（强制同步布局），
-    // 正拖着卡时它就是把帧率拖下去的那笔额外开销
-    if (this.gesture || this.spotRaf) return;
-    const t = ev.target;
-    const card = t && t.closest ? t.closest('.kbwb-card') : null;
-    if (!card) return;
-    const x = ev.clientX, y = ev.clientY;
-    this.spotRaf = requestAnimationFrame(() => {
-      this.spotRaf = 0;
-      if (!card.isConnected) return;
-      const r = card.getBoundingClientRect();
-      card.style.setProperty('--mx', (x - r.left) + 'px');
-      card.style.setProperty('--my', (y - r.top) + 'px');
-      if (this.spotCard !== card) {
-        if (this.spotCard && this.spotCard.isConnected) this.spotCard.removeClass('is-spot');
-        card.addClass('is-spot');
-        this.spotCard = card;
-      }
-    });
-  }
+  spotMove(ev) { return this._renderer.spotMove(ev); }
 
   onClose() {
     // 关标签时若有未完成手势，把 document / 手柄上的监听摘干净，避免泄漏
@@ -2551,102 +2772,11 @@ class WorkbenchView extends ItemView {
     return Promise.resolve();
   }
 
-  /* ---------------------------------------------- 渲染主流程 */
+  /* ---------------------------------------------- 渲染主流程
+     Phase 3 把整版重建收进 RenderScheduler（守卫 / stage 换入 / 滚动保持 / 焦点与跳转都在那边），
+     view 只留入口，保住 view.render() 的对外签名与 promise 语义。 */
 
-  async render() {
-    if (this.rendering) { this.pendingRender = true; return; }
-    // 拖动/缩放进行中不重建 DOM：否则正在拖的元素会被换掉，松手时写回旧坐标（"回到原位"的成因）
-    if (this.gesture) { this.pendingRender = true; return; }
-    this.rendering = true;
-    const keepFocus = !!this.inputEl && document.activeElement === this.inputEl;
-    const host = this.contentEl;
-    const scrollTop = host.scrollTop;
-
-    try {
-      do {
-        this.pendingRender = false;
-        // 手势可能在上一轮构建的 await 期间开始：此时不能换掉容器内容，
-        // 否则正在拖的节点被销毁，松手就"回到原位"
-        if (this.gesture) { this.pendingRender = true; break; }
-        // 设置里改了最小宽/高，或视图被搬到别处（onOpen 之外也要跟一次）：幂等，很便宜
-        this.applyMinSize();
-        // 入场动效只在第一次渲染播放，之后的自动刷新不再闪
-        if (this.hasRendered) host.removeClass('kbwb-animate');
-        else { host.addClass('kbwb-animate'); this.hasRendered = true; }
-        host.toggleClass('kbwb-no-fx', !this.plugin.settings.hoverFx);
-        this.cardIndex = 0;
-        this.inputEl = null;
-        // 侧栏窄到一定程度时，横向自由摆放没有意义：显示层退化成单列
-        const paneW = (this.contentEl.clientWidth || (window.innerWidth || 900));
-        this.narrowPane = paneW < 420;
-        this.stackRow = 1;
-        this.plugin.applyFonts(this.containerEl);
-        // 关键：先建到游离容器里，最后一次同步换入。
-        // 直接 host.empty() 会让滚动高度瞬间塌成 0 → 浏览器把 scrollTop 夹到顶，
-        // 构建又要 await 若干次读盘 → 用户看到"闪一下回到最上面"
-        // （点收藏/置顶、勾任务、60s 自动刷新全中招）。
-        const stage = document.createElement('div');
-        // 记下每张卡自己的滚动位置，换入后原样还回去。
-        // 只还原面板 scrollTop 不够：长列表（任务/搜索/目录）滚在卡体自己身上，
-        // 整版重建会把它们全部归零 —— 用户看到的"勾完任务跳回列表最上面"就是这个。
-        const keepCardScroll = this.cardScrollMap();
-        this._tasksShared = null;   // 本轮渲染重新扫，任务卡与到期日历共用这一份结果
-        this.plugin._todosShared = null;   // 待办同理：月历红点与待办卡共用一份
-        this.buildHeader(stage);
-        const grid = stage.createDiv({ cls: 'kbwb-grid' });
-        let layout = this.plugin.layoutList();
-        // 窄栏是"按 DOM 顺序堆叠"的：把用户摆的行号翻译成 DOM 顺序，
-        // 否则在左侧栏里拖动换序完全看不出来（看起来像"拖了没反应"）
-        if (this.narrowPane) {
-          layout = layout.slice().sort((a, b) => (a.row - b.row) || (a.col - b.col));
-        }
-        for (const slot of layout) {
-          if (!slot.on) continue;
-          if (slot.collapsed) { this.buildCollapsedCard(grid, slot); continue; }
-          const unit = cardUnit(this, slot.id);
-          if (!unit) continue;
-          await unit.build(grid);
-        }
-        this.buildHiddenBar(grid);
-        // —— 换入：同一个同步块内摘旧插新，中间不触发绘制，滚动位置不动 ——
-        host.empty();
-        for (const k of Array.prototype.slice.call(stage.children || [])) host.appendChild(k);
-        this.restoreCardScroll(keepCardScroll);
-      } while (this.pendingRender);
-    } catch (err) {
-      console.error('[kb-workbench] 渲染失败', err);
-      host.createDiv({ cls: 'kbwb-error', text: '工作台渲染失败：' + (err && err.message ? err.message : err) });
-    } finally {
-      this.rendering = false;
-    }
-
-    if (this.inputEl) {
-      this.inputEl.value = this.searchText;
-      if (keepFocus) {
-        this.inputEl.focus();
-        const n = this.inputEl.value.length;
-        try { this.inputEl.setSelectionRange(n, n); } catch (e) { /* ignore */ }
-      }
-    }
-
-    if (this.jumpToSearch) {
-      // 点标签转搜索时不要还原滚动，否则看起来像"跳过去又弹回来"
-      this.jumpToSearch = false;
-      if (this.searchCardEl && typeof this.searchCardEl.scrollIntoView === 'function') {
-        try { this.searchCardEl.scrollIntoView({ block: 'start', behavior: 'auto' }); }
-        catch (e) { host.scrollTop = 0; }
-      } else {
-        host.scrollTop = 0;
-      }
-      if (this.inputEl) {
-        this.inputEl.focus();
-        const n = this.inputEl.value.length;
-        try { this.inputEl.setSelectionRange(n, n); } catch (e) { /* ignore */ }
-      }
-    } else if (scrollTop) {
-      host.scrollTop = scrollTop;
-    }
-  }
+  render() { return this._renderer.render(); }
 
   /* ---------------------------------------------- 顶部条 */
 
@@ -3307,34 +3437,10 @@ class WorkbenchView extends ItemView {
     this.syncStars();
   }
 
-  /** 某张卡的卡体（长列表的滚动就发生在这里） */
-  cardBodyOf(modId) {
-    const grid = this.contentEl.find ? this.contentEl.find('.kbwb-grid') : null;
-    if (!grid) return null;
-    const card = Array.prototype.slice.call(grid.children || [])
-      .find((c) => c.dataset && c.dataset.mod === modId);
-    return card && card.find ? card.find('.kbwb-card-body') : null;
-  }
-
-  /** 重建前记下每张卡的滚动位置 */
-  cardScrollMap() {
-    const out = [];
-    const grid = this.contentEl.find ? this.contentEl.find('.kbwb-grid') : null;
-    if (!grid) return out;
-    for (const c of Array.prototype.slice.call(grid.children || [])) {
-      const id = c.dataset && c.dataset.mod;
-      const body = c.find ? c.find('.kbwb-card-body') : null;
-      if (id && body && body.scrollTop) out.push([id, body.scrollTop]);
-    }
-    return out;
-  }
-
-  restoreCardScroll(map) {
-    for (const pair of (map || [])) {
-      const body = this.cardBodyOf(pair[0]);
-      if (body) body.scrollTop = pair[1];
-    }
-  }
+  /* ---------- 卡滚动位置（Phase 3 收进 RenderScheduler，这里只留入口） ---------- */
+  cardBodyOf(modId) { return this._renderer.cardBodyOf(modId); }
+  cardScrollMap() { return this._renderer.cardScrollMap(); }
+  restoreCardScroll(map) { return this._renderer.restoreCardScroll(map); }
 
   /**
    * 勾完任务：只重建任务卡（refreshCard 内部会保住它的滚动位置），
@@ -3353,72 +3459,11 @@ class WorkbenchView extends ItemView {
     }
   }
 
-  /** 其他卡里已渲染的行：★ 点亮态跟着收藏清单走 */
-  syncStars() {
-    const pins = this.plugin.pinnedPaths();
-    const rows = this.contentEl.findAll('.kbwb-item, .kbwb-res, .kbwb-fileleaf');
-    for (const row of rows) {
-      const p = row.dataset && row.dataset.path;
-      if (!p) continue;
-      const star = row.find('.kbwb-star');
-      if (!star) continue;
-      const on = pins.indexOf(p) >= 0;
-      star.toggleClass('is-on', on);
-      star.setAttr('title', on ? '取消收藏' : '收藏到工作台');
-    }
-  }
+  /** 其他卡里已渲染的行：★ 点亮态跟着收藏清单走（Phase 3 收进 RenderScheduler） */
+  syncStars() { return this._renderer.syncStars(); }
 
-  /** 只重建一张卡（串行：连点 ★ / 📌 时两次重建会互相把对方刚插好的节点摘掉） */
-  refreshCard(modId) {
-    const run = () => this._refreshCardNow(modId);
-    this._cardChain = (this._cardChain || Promise.resolve()).then(run, run);
-    return this._cardChain;
-  }
-
-  async _refreshCardNow(modId) {
-    const grid = this.contentEl.find ? this.contentEl.find('.kbwb-grid') : null;
-    if (!grid) return false;
-    const kids = Array.prototype.slice.call(grid.children || []);
-    const idx = kids.findIndex((c) => c.dataset && c.dataset.mod === modId);
-    if (idx < 0) return false;
-    const old = kids[idx];
-    // 这张卡自己的滚动位置（勾完一条任务、点完一次收藏都要保住）
-    const oldBody = old.find ? old.find('.kbwb-card-body') : null;
-    const keepTop = oldBody ? oldBody.scrollTop : 0;
-    const slot = this.plugin.slotOf(modId);
-    const stage = document.createElement('div');
-    this._tasksShared = null;   // 单卡重建 = 用户刚改过数据，必须重扫，不复用上一轮结果
-    this.plugin._todosShared = null;
-    try {
-      if (slot.collapsed) this.buildCollapsedCard(stage, slot);
-      else {
-        const unit = cardUnit(this, modId);
-        if (!unit) return false;
-        await unit.build(stage);
-      }
-    } catch (err) {
-      console.error('[kb-workbench] 单卡重建失败', modId, err);
-      return false;
-    }
-    const fresh = Array.prototype.slice.call(stage.children || [])
-      .find((c) => c.dataset && c.dataset.mod === modId);
-    if (!fresh) return false;
-    // 替换不是入场：新节点不许再播 kbwb-rise。
-    // （宿主首屏之后一直带 .kbwb-animate，只有下一次整版渲染才摘；而 card() 给每个新节点
-    //  写了 --i，于是点一次月历就把这张卡从 opacity:0 淡入一遍 = 用户看到的「闪一下」。）
-    fresh.addClass('kbwb-no-rise');
-    fresh.style.setProperty('--i', '0');
-    // 同帧换入：旧的还挂着时先插新的，再摘旧的，网格高度不塌
-    if (kids[idx + 1]) grid.insertBefore(fresh, kids[idx + 1]);
-    else grid.appendChild(fresh);
-    grid.removeChild(old);
-    if (keepTop) {
-      const nb = fresh.find ? fresh.find('.kbwb-card-body') : null;
-      if (nb) nb.scrollTop = keepTop;
-    }
-    this.cardIndex = (this.cardIndex || 0) + 1;
-    return true;
-  }
+  /** 只重建一张卡（实现与串行化在 RenderScheduler，Phase 3 抽出；签名与 promise 语义不变） */
+  refreshCard(modId) { return this._renderer.refreshCard(modId); }
 }
 
 /**
