@@ -235,15 +235,6 @@ function resolveCopyPreview(layout, movedId, box) {
   }).map((s) => ({ id: s.id, col: s.col, row: s.row, w: s.w, h: s.h }));
 }
 
-const BUILDERS = {
-  search: 'buildSearchCard', quick: 'buildQuickCard', pinned: 'buildPinnedCard',
-  recent: 'buildRecentCard', tasks: 'buildTaskCard', nav: 'buildNavCard',
-  stats: 'buildStatsCard', hygiene: 'buildHygieneCard',
-  due: 'buildDueCard', scratch: 'buildScratchCard', tags: 'buildTagsCard',
-  calendar: 'buildCalendarCard', writing: 'buildWritingCard',
-  todos: 'buildTodosCard',
-};
-
 /* 宽度单位 = 1/48 栏（48 栏网格）；高度单位 = 8px 行 */
 const SIZE_PRESETS = [
   { label: '小', w: 16, h: 22 },     // 1/3 宽
@@ -853,6 +844,1009 @@ function findTodoLine(text, line, expectText) {
   }
   return best;
 }
+
+/* ================================================================ 卡片工厂 */
+/* Phase 2：每张卡一个单元 { id, title, icon, build(view, grid) }。
+   build 是模块作用域函数（不再挂在 view 上）：拿 view 当显式参数，卡片代码不再隐含依赖
+   WorkbenchView 的 this —— 想单独验一张卡，喂个假 view 即可。title/icon 一律从 MODULES 取，
+   避免「卡片表」与「构建器」两处漂移。 */
+const CARD_FACTORY = Object.create(null);
+function registerCard(id, build) {
+  const meta = MODULES.find((m) => m.id === id) || { title: id, icon: '' };
+  CARD_FACTORY[id] = { id, title: meta.title, icon: meta.icon, build };
+}
+/* 分派：查不到 = 这张卡不存在（14 张已全部迁进工厂）。 */
+function cardUnit(view, id) {
+  const u = CARD_FACTORY[id];
+  return u ? { build: (grid) => u.build(view, grid) } : null;
+}
+function buildSearchCard(view, grid) {
+    const c = view.card(grid, 'search', null);
+    c.setChip(view.searchText ? '搜索中…' : null);
+    view.searchChip = c.setChip;
+
+    const box = c.body.createDiv({ cls: 'kbwb-search' });
+    setIcon(box.createSpan({ cls: 'kbwb-search-icon' }), 'search');
+    const input = box.createEl('input', {
+      cls: 'kbwb-input', type: 'text', placeholder: '搜索整个知识库：标题、小标题、标签、正文…',
+    });
+    const kbd = box.createDiv({ cls: 'kbwb-kbd' });
+    kbd.createSpan({ text: 'Enter' });
+    kbd.createSpan({ text: 'Esc' });
+    view.inputEl = input;
+    input.value = view.searchText;
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { view.searchText = ''; input.value = ''; view.clearResults(); }
+      if (e.key === 'Enter') { const first = view.resultsEl.querySelector('.kbwb-res'); if (first) first.click(); }
+    });
+    const run = debounce(() => view.runSearch(), 220, true);
+    input.addEventListener('input', () => { view.searchText = input.value; run(); });
+
+    view.resultsEl = c.body.createDiv({ cls: 'kbwb-results' });
+    if (view.searchText) view.runSearch();
+    else view.clearResults();
+}
+registerCard('search', buildSearchCard);
+
+
+function buildQuickCard(view, grid) {
+    const c = view.card(grid, 'quick', null);
+    const tplCount = view.plugin.listTemplates().length;
+    c.setChip(tplCount ? '模板 ' + tplCount + ' 个' : '未设模板目录');
+    const row = c.body.createDiv({ cls: 'kbwb-btns' });
+
+    const mk = (icon, label, fn, title) => {
+      const b = row.createEl('button', { cls: 'kbwb-btn', attr: title ? { title: title } : {} });
+      setIcon(b.createSpan({ cls: 'kbwb-btn-icon' }), icon);
+      b.createSpan({ cls: 'kbwb-btn-text', text: label });
+      b.addEventListener('click', () => { fn(); });
+      return b;
+    };
+
+    mk('calendar-days', '今日笔记', () => view.plugin.createDailyNote(), '按「日记」核心插件的文件夹与格式创建或打开今日笔记');
+    mk('calendar-minus', '昨日笔记', () => view.plugin.openDailyOffset(-1), '直接打开昨天的日记（不存在则提示）');
+    mk('file-plus', '新建笔记', () => view.newNoteWithTemplates(), '填标题 + 从模板目录里选一个模板（也可以当场新增模板）');
+    mk('layout-template', '从模板新建', () => view.plugin.pickTemplateFlow(), '输入式挑模板（边打字边过滤），选中即建');
+    mk('file-plus', '新增模板', () => view.newTemplateFlow(), '在同一个模板目录下新建一个模板文件');
+
+    for (const b of (view.plugin.settings.quickButtons || [])) {
+      if (!b || !b.label) continue;
+      mk('plus', b.label, () => view.plugin.createNoteFlow({
+        folder: b.folder || view.plugin.settings.newNoteFolder,
+        template: b.template,
+        suggest: b.prefix ? moment().format('YYYYMMDD-HHmm') : '',
+      }), (b.template ? '模板：' + b.template : '空白笔记') + (b.folder ? ' ｜ 位置：' + b.folder : ''));
+    }
+
+    const add = row.createEl('button', { cls: 'kbwb-btn kbwb-btn-ghost', attr: { title: '在插件设置里增删按钮' } });
+    setIcon(add.createSpan({ cls: 'kbwb-btn-icon' }), 'settings-2');
+    add.createSpan({ cls: 'kbwb-btn-text', text: '自定义按钮' });
+    add.addEventListener('click', () => view.plugin.openSettings());
+}
+registerCard('quick', buildQuickCard);
+
+function buildPinnedCard(view, grid) {
+    const pins = view.plugin.pinnedPaths();
+    const sticks = view.plugin.stuckPaths().filter((p) => pins.indexOf(p) >= 0);
+    const rest = pins.filter((p) => sticks.indexOf(p) < 0);
+    // chip 要短：抓手常驻卡顶正中，chip 太长会钻到它底下（实测 "置顶 2 · 共 2 篇" 会压 25×8px）
+    const c = view.card(grid, 'pinned', pins.length
+      ? (sticks.length ? '置顶 ' + sticks.length : pins.length + ' 篇')
+      : null);
+    if (!pins.length) {
+      view.empty(c.body, '任意笔记行右侧点 ★ 收藏到这里；收藏后点 📌 置顶 —— 置顶的钉在卡片顶上，滚动也不会被推走。', 'star');
+      return;
+    }
+    if (sticks.length) {
+      const strip = c.body.createDiv({ cls: 'kbwb-sticky' });
+      for (const path of sticks) view.pinRow(strip, path, true);
+    }
+    if (rest.length) {
+      const list = c.body.createDiv({ cls: 'kbwb-pinlist' });
+      for (const path of rest) view.pinRow(list, path, false);
+    }
+}
+registerCard('pinned', buildPinnedCard);
+
+function buildRecentCard(view, grid) {
+    const c = view.card(grid, 'recent', null);
+    let mode = view.plugin.recentMode || 'edited';
+    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
+    const fill = (id) => {
+      c.body.empty();
+      const list = id === 'opened' ? view.plugin.recentOpened()
+        : id === 'review' ? view.plugin.reviewPicks()
+          : view.plugin.recentEdited();
+      c.setChip(list.length + ' 篇');
+      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.m === id));
+      if (!list.length) {
+        view.empty(c.body, id === 'opened' ? '还没有打开记录：打开几篇笔记后这里就有内容了。'
+          : id === 'review' ? '库里还没有 14 天以上的旧笔记。'
+            : '这个库还没有 Markdown 笔记。', 'history');
+        return;
+      }
+      for (const item of list) {
+        const f = item.file || view.app.vault.getFileByPath(normalizePath(item.path));
+        if (!f) continue;
+        const note = id === 'review' ? '已 ' + Math.floor((Date.now() - f.stat.mtime) / 86400000) + ' 天未动' : relTime(item.time);
+        view.fileRow(c.body, f, note, 'kbwb-item');
+      }
+    };
+    for (const [id, label] of [['edited', '编辑'], ['opened', '打开'], ['review', '回顾']]) {
+      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label });
+      b.dataset.m = id;
+      b.addEventListener('click', () => { mode = id; view.plugin.recentMode = id; fill(id); });
+    }
+    fill(mode);
+}
+registerCard('recent', buildRecentCard);
+
+function buildNavCard(view, grid) {
+    const tree = view.plugin.folderTree();
+    const c = view.card(grid, 'nav', tree.length ? tree.length + ' 个分区' : null);
+    if (!tree.length) { view.empty(c.body, '库里还没有笔记。', 'folder-tree'); return; }
+
+    const renderLevel = (host, nodes, depth) => {
+      for (const node of nodes) {
+        const row = host.createDiv({ cls: 'kbwb-folder' });
+        const twisty = row.createDiv({ cls: 'kbwb-twisty' });
+        if (node.children.length || node.files.length) {
+          setIcon(twisty, 'chevron-right');
+          if (view.expanded.has(node.path)) twisty.addClass('is-open');
+        } else {
+          twisty.addClass('is-leaf');
+        }
+        const glyph = row.createSpan({ cls: 'kbwb-folder-glyph' });
+        setIcon(glyph, depth === 0 ? 'library' : 'folder');
+        const name = row.createSpan({ cls: 'kbwb-folder-name', text: node.name });
+        name.setAttr('title', '打开该文件夹里最新的一篇');
+        row.createSpan({ cls: 'kbwb-chip kbwb-chip-soft', text: String(node.count) });
+        name.addEventListener('click', (e) => { e.stopPropagation(); view.plugin.openFolderFirst(node); });
+
+        row.addEventListener('click', () => {
+          // 有子目录或有笔记：点行即展开；空目录才去打开
+          if (!node.children.length && !node.files.length) { view.plugin.openFolderFirst(node); return; }
+          if (view.expanded.has(node.path)) view.expanded.delete(node.path);
+          else view.expanded.add(node.path);
+          c.body.empty();
+          renderLevel(c.body, tree, 0);
+        });
+
+        if (view.expanded.has(node.path)) {
+          const sub = host.createDiv({ cls: 'kbwb-sub' });
+          if (node.children.length) renderLevel(sub, node.children, depth + 1);
+          for (const f of node.files.slice(0, 5)) {
+            const fr = sub.createDiv({ cls: 'kbwb-fileleaf' });
+            fr.createSpan({ cls: 'kbwb-fileleaf-name', text: f.basename });
+            fr.createSpan({ cls: 'kbwb-time', text: relTime(f.stat.mtime) });
+            fr.addEventListener('click', () => view.plugin.openFile(f));
+          }
+        }
+      }
+    };
+    renderLevel(c.body, tree, 0);
+}
+registerCard('nav', buildNavCard);
+
+function buildHygieneCard(view, grid) {
+    const h = view.plugin.computeHygiene();
+    const total = h.empty.length + h.untagged.length + h.orphan.length;
+    const c = view.card(grid, 'hygiene', total ? total + ' 项待整理' : '干净');
+    const body = c.body;
+
+    /* ---- 第二十二轮：全盘扫描 —— 拿磁盘（文件系统）和体检卡（缓存）对账 ---- */
+    const scan = body.createDiv({ cls: 'kbwb-scan' });
+    const row = scan.createDiv({ cls: 'kbwb-scan-row' });
+    const dirInput = row.createEl('input', { cls: 'kbwb-input kbwb-scan-dir', type: 'text', attr: { placeholder: '目录（留空 = 整库）' } });
+    dirInput.value = view.plugin.settings.scanRoot || '';
+    const runBtn = row.createEl('button', { cls: 'kbwb-btn kbwb-scan-run', text: '全盘扫描' });
+    const stopBtn = row.createEl('button', { cls: 'kbwb-btn kbwb-scan-stop', text: '停止' });
+    stopBtn.hide();
+    const status = scan.createDiv({ cls: 'kbwb-scan-status' });
+    const outEl = scan.createDiv({ cls: 'kbwb-scan-out' });
+
+    const groups = [
+      { key: 'empty', icon: 'file-x', label: '近空笔记', hint: '≤ 320 字节，基本只有骨架', list: h.empty },
+      { key: 'untagged', icon: 'tag', label: '无标签', hint: '没有 YAML tags 也没有 #标签', list: h.untagged },
+      { key: 'orphan', icon: 'unlink', label: '无入链', hint: '没有任何笔记链到它', list: h.orphan },
+    ];
+
+    const wrap = body.createDiv({ cls: 'kbwb-hygiene' });
+    for (const g of groups) {
+      const col = wrap.createDiv({ cls: 'kbwb-hy-col' });
+      const head = col.createDiv({ cls: 'kbwb-hy-head' });
+      const ico = head.createSpan({ cls: 'kbwb-hy-icon' });
+      setIcon(ico, g.icon);
+      head.createSpan({ cls: 'kbwb-hy-label', text: g.label });
+      head.createSpan({ cls: 'kbwb-hy-count' + (g.list.length ? '' : ' is-zero'), text: String(g.list.length) });
+      col.createDiv({ cls: 'kbwb-hy-hint', text: g.hint });
+
+      if (!g.list.length) {
+        col.createDiv({ cls: 'kbwb-hy-ok', text: '没有' });
+        continue;
+      }
+      const listEl = col.createDiv({ cls: 'kbwb-hy-list' });
+      const render = (limit) => {
+        listEl.empty();
+        for (const f of g.list.slice(0, limit)) {
+          const row = listEl.createDiv({ cls: 'kbwb-hy-row' });
+          row.createSpan({ cls: 'kbwb-hy-name', text: f.basename });
+          row.createSpan({ cls: 'kbwb-time', text: folderOf(f.path) || '根目录' });
+          row.setAttr('title', f.path);
+          row.addEventListener('click', () => view.plugin.openFile(f));
+        }
+        if (g.list.length > limit) {
+          const more = listEl.createDiv({ cls: 'kbwb-hy-more', text: '展开全部 ' + g.list.length + ' 篇' });
+          more.addEventListener('click', () => render(g.list.length));
+        }
+      };
+      render(4);
+    }
+
+    /* 全盘扫描的控件在卡片最上面（下面紧跟三份缓存清单）——
+       按钮如果放在清单底下，卡体一滚动就看不见它了，等于没有。 */
+    const normRoot = () => String(dirInput.value || '').trim().replace(/^\/+|\/+$/g, '');
+    const GROUPS = [
+      ['notIndexed', '磁盘上有、Obsidian 没索引', '在隐藏目录 / 以 . 开头 / 被「已排除的文件」挡掉 ⇒ 体检卡永远看不见它'],
+      ['noCache', '索引里有、metadata 缓存没上', '这篇的标签与链接在体检里等于不存在（刚写入或库还没解析完）'],
+      ['tagMissed', '缓存说没标签，正文里其实有', '常见于标签被代码块包住、或写法不被 Obsidian 认'],
+      ['tagExtra', '缓存说有标签，自己解析没找到', '两边口径不一致，报出来供核对'],
+      ['orphanDiff', '缓存说没人链它，正文里其实链了', '入链只在扫描范围内统计（扫子目录时这里会偏多）'],
+    ];
+
+    const paintResult = () => {
+      outEl.empty();
+      const r = view.plugin.lastScan;
+      if (!r) { status.hide(); return; }
+      status.show();
+      const bits = ['磁盘 ' + r.disk + ' 篇 · 已看 ' + r.scanned + ' 篇 · ' + r.seconds + 's'];
+      if (r.dirs) bits.push('走过 ' + r.dirs + ' 个目录');
+      if (r.root && r.root !== '（整库）') bits.push('范围 ' + r.root);
+      if (r.capped) bits.push('超上限被截断');
+      if (r.stopped) bits.push('已手动停止');
+      // 磁盘比索引少 = 磁盘列表没列全（正常情况下磁盘 ⊇ 索引：隐藏/被排除的文件只在磁盘上）。
+      // 真机那次"磁盘 1 篇"就是这个形状 —— 写出来，别再靠人猜是扫描坏了还是库真的空了。
+      if (r.lessThanIndex) bits.push('注意：比索引少 ' + r.lessThanIndex + ' 篇，磁盘列表可能没列全');
+      if (r.error) bits.push(r.error);
+      status.setText(bits.join(' ｜ '));
+      if (r.error) return;
+      const total = GROUPS.reduce((n, g) => n + r[g[0]].length, 0);
+      if (!total) {
+        view.empty(outEl, '没发现漏掉的：磁盘上的 .md 都被索引了，标签与入链两边一致。', 'scan-line');
+      } else {
+        for (const [key, label, hint] of GROUPS) {
+          const list = r[key];
+          if (!list.length) continue;
+          const col = outEl.createDiv({ cls: 'kbwb-scan-group' });
+          const head = col.createDiv({ cls: 'kbwb-scan-head' });
+          head.createSpan({ cls: 'kbwb-scan-label', text: label });
+          head.createSpan({ cls: 'kbwb-scan-count', text: String(list.length) });
+          col.createDiv({ cls: 'kbwb-scan-hint', text: hint });
+          const inner = col.createDiv({ cls: 'kbwb-scan-list' });
+          const render2 = (limit) => {
+            inner.empty();
+            for (const it of list.slice(0, limit)) {
+              const line = inner.createDiv({ cls: 'kbwb-scan-line' + (it.file ? ' is-openable' : '') });
+              const base = it.path.slice(it.path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
+              line.createSpan({ cls: 'kbwb-scan-name', text: it.file ? it.file.basename : base });
+              line.createSpan({ cls: 'kbwb-time', text: folderOf(it.path) || '根目录' });
+              line.setAttr('title', it.path + (it.file ? '' : '（Obsidian 没索引它，点开无效）'));
+              if (it.file) line.addEventListener('click', () => view.plugin.openFile(it.file));
+            }
+            if (list.length > limit) {
+              const more = inner.createDiv({ cls: 'kbwb-hy-more', text: '展开全部 ' + list.length + ' 条' });
+              more.addEventListener('click', () => render2(list.length));
+            }
+          };
+          render2(5);
+        }
+      }
+      const clr = outEl.createEl('button', { cls: 'kbwb-btn kbwb-scan-clear', text: '清除结果' });
+      clr.addEventListener('click', () => { view.plugin.clearScan(); paintResult(); });
+    };
+
+    dirInput.addEventListener('input', () => { view.plugin.settings.scanRoot = normRoot(); view.plugin.saveSettings(); });
+
+    runBtn.addEventListener('click', async () => {
+      if (view.plugin.scanRunning) return;
+      view.plugin.scanRunning = true;
+      view.plugin.settings.scanRoot = normRoot();
+      view.plugin.saveSettings();
+      runBtn.disabled = true;
+      runBtn.setText('扫描中…');
+      stopBtn.show();
+      status.show();
+      status.setText('扫描中…');
+      const r = await view.plugin.fullScan(
+        (n, total) => { status.setText('已看 ' + n + ' / ' + total + ' 篇…'); },
+        () => !view.plugin.scanRunning
+      );
+      view.plugin.scanRunning = false;
+      if (!view.containerEl.isConnected) return;
+      runBtn.disabled = false;
+      runBtn.setText('全盘扫描');
+      stopBtn.hide();
+      paintResult();
+      if (!r.error) {
+        new Notice('全盘扫描：磁盘 ' + r.disk + ' 篇，发现 ' +
+          (r.notIndexed.length + r.noCache.length + r.tagMissed.length + r.tagExtra.length + r.orphanDiff.length) + ' 处不一致');
+      }
+    });
+    stopBtn.addEventListener('click', () => { view.plugin.scanRunning = false; });
+
+    paintResult();
+}
+registerCard('hygiene', buildHygieneCard);
+
+async function buildTaskCard(view, grid) {
+    const c = view.card(grid, 'tasks', '扫描中…');
+    const body = c.body;
+    view.skeleton(body, 4);
+
+    const all = await view.tasksForRender();
+    if (!view.containerEl.isConnected) return;
+    body.empty(); // 骨架条必须清掉，否则会一直闪在卡片最上面（实测 bug）
+    const today = todayStr();
+    const t0 = startOfToday();
+    const counts = {
+      open: all.filter((t) => !t.done).length,
+      today: all.filter((t) => !t.done && isTodayTask(t, today, t0)).length,
+      overdue: all.filter((t) => !t.done && t.isOverdue).length,
+      done: all.filter((t) => t.doneToday).length,
+    };
+
+    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
+    const defs = [['open', '未完成'], ['today', '今天'], ['overdue', '逾期'], ['done', '今天完成']];
+
+    // 今日进度：今天勾掉的 / (今天勾掉的 + 今天待办)
+    const todayOpen = counts.today;
+    const todayAll = counts.done + todayOpen;
+    const progress = c.body.createDiv({ cls: 'kbwb-progress' });
+    const pHead = progress.createDiv({ cls: 'kbwb-progress-head' });
+    pHead.createSpan({ cls: 'kbwb-progress-label', text: '今日进度' });
+    pHead.createSpan({ cls: 'kbwb-progress-val', text: counts.done + ' / ' + todayAll });
+    const track = progress.createDiv({ cls: 'kbwb-progress-track' });
+    const fillEl = track.createDiv({ cls: 'kbwb-progress-fill' });
+    fillEl.style.width = todayAll ? Math.max(2, Math.round(counts.done / todayAll * 100)) + '%' : '0%';
+
+    const listWrap = body.createDiv({ cls: 'kbwb-task-list' });
+
+    const st = view.plugin.lastTaskStats || { empty: 0, template: 0, dup: 0 };
+    const ignoredBits = [];
+    if (st.template) ignoredBits.push('模板 ' + st.template);
+    if (st.empty) ignoredBits.push('空 ' + st.empty);
+    if (st.dup) ignoredBits.push('重复 ' + st.dup);
+    if (ignoredBits.length) {
+      const hint = body.createDiv({ cls: 'kbwb-count kbwb-hint' });
+      hint.createSpan({ text: '已忽略 ' + (st.template + st.empty + st.dup) + ' 条（' + ignoredBits.join(' · ') + '）' });
+      const excl = (view.plugin.settings.taskExclude || '').trim();
+      if (excl) hint.createSpan({ cls: 'kbwb-hint-dim', text: ' ｜ 排除目录：' + excl });
+    }
+
+    const paint = (id) => {
+      listWrap.empty();
+      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.f === id));
+      c.setChip('共 ' + all.length + ' 条');
+      const list = all.filter((t) => {
+        if (id === 'open') return !t.done;
+        if (id === 'today') return !t.done && isTodayTask(t, today, t0);
+        if (id === 'overdue') return !t.done && t.isOverdue;
+        return t.doneToday;
+      });
+      if (!list.length) {
+        view.empty(listWrap, id === 'open' ? '没有未完成任务，很清爽。'
+          : id === 'today' ? '今天没有到期任务。判定口径：📅 到期日或 ⏳ 计划日 = 今天、带 #today、正文含 ' + today + '、或文件名/路径含 ' + today + '。'
+          : id === 'overdue' ? '没有逾期任务（按 📅 到期日判断）。'
+          : '今天还没有勾掉的任务。',
+          id === 'overdue' ? 'clock' : 'circle-check-big');
+        return;
+      }
+      let shown = 0, currentFile = null;
+      for (const t of list) {
+        if (shown >= view.plugin.settings.taskLimit) break;
+        if (t.file.path !== currentFile) {
+          currentFile = t.file.path;
+          const h = listWrap.createDiv({ cls: 'kbwb-task-file' });
+          const link = h.createSpan({ cls: 'kbwb-task-file-name', text: dirName(t.file.path) });
+          link.addEventListener('click', () => view.plugin.openFile(t.file));
+          h.createSpan({ cls: 'kbwb-task-file-path', text: folderOf(t.file.path) });
+          h.createSpan({ cls: 'kbwb-time', text: relTime(t.file.stat.mtime) });
+        }
+        view.taskRow(listWrap, t);
+        shown++;
+      }
+      if (list.length > shown) {
+        listWrap.createDiv({ cls: 'kbwb-count', text: '另有 ' + (list.length - shown) + ' 条未显示（设置里可调大上限）' });
+      }
+    };
+
+    for (const [id, label] of defs) {
+      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label + ' ' + counts[id] });
+      b.dataset.f = id;
+      b.addEventListener('click', () => {
+        view.taskFilter = id;
+        view.plugin.settings.taskFilter = id;
+        view.plugin.saveSettings();
+        paint(id);
+      });
+    }
+    paint(view.taskFilter);
+}
+registerCard('tasks', buildTaskCard);
+
+async function buildStatsCard(view, grid) {
+    const c = view.card(grid, 'stats', null);
+    const body = c.body;
+    const paint = (s) => {
+      if (!view.containerEl.isConnected) return;
+      body.empty();
+      c.setChip(String(s.md) + ' 篇');
+      const wrap = body.createDiv({ cls: 'kbwb-stats' });
+      const animate = !view.statsAnimated;
+      const cell = (label, value, note) => {
+        const d = wrap.createDiv({ cls: 'kbwb-stat' });
+        const v = d.createDiv({ cls: 'kbwb-stat-v' });
+        // 数字与单位拆开：等宽字体下整串 "18.4 MB" 太宽，会把格子挤爆
+        const m = String(value).match(/^([\d.,]+)(\s+\S.*)$/);
+        const num = v.createSpan({ cls: 'kbwb-stat-num', text: m ? m[1] : String(value) });
+        if (m) v.createSpan({ cls: 'kbwb-stat-unit', text: m[2].trim() });
+        if (animate) view.countUp(num, num.textContent);
+        d.createDiv({ cls: 'kbwb-stat-l', text: label });
+        if (note) d.createDiv({ cls: 'kbwb-stat-n', text: note });
+      };
+      cell('笔记', String(s.md), s.nonMd ? '附件/其他 ' + s.nonMd : '全库 ' + s.total + ' 个文件');
+      cell('今日新增', String(s.todayNew));
+      cell('今日修改', String(s.todayEdit));
+      cell('7 天活跃', String(s.week), '日均 ' + (s.week / 7).toFixed(1) + ' 篇');
+      cell('标签', String(s.tagCount), s.topTags.length ? '最热 #' + s.topTags[0][0] + ' × ' + s.topTags[0][1] : '暂无标签');
+      cell('分区', String(s.folders.length), s.folders.length ? '最大 ' + s.folders[0].name : '平铺在根目录');
+      cell('容量', fmtSize(s.bytes));
+      if (view.plugin.settings.showWordCount) {
+        cell('字数', s.words === null ? '—' : (s.words >= 10000 ? (s.words / 10000).toFixed(1) + ' 万' : String(s.words)), '估算');
+      }
+      view.statsAnimated = true;
+
+      // 近 7 天火花条
+      if (s.hist7 && s.hist7.length) {
+        const spark = body.createDiv({ cls: 'kbwb-spark' });
+        spark.createDiv({ cls: 'kbwb-spark-label', text: '近 7 天' });
+        const bars = spark.createDiv({ cls: 'kbwb-spark-bars' });
+        const max = Math.max.apply(null, s.hist7.concat([1]));
+        s.hist7.forEach((v, i) => {
+          const b = bars.createDiv({ cls: 'kbwb-spark-bar' + (i === s.hist7.length - 1 ? ' is-today' : '') });
+          b.style.height = Math.max(8, Math.round(v / max * 100)) + '%';
+          b.setAttr('title', (s.hist7Labels[i] || '') + '：' + v + ' 篇');
+          if (v === max) b.addClass('is-peak');
+        });
+        spark.createDiv({ cls: 'kbwb-spark-val', text: '峰值 ' + max });
+      }
+
+      if (s.topTags.length) {
+        const tags = body.createDiv({ cls: 'kbwb-tags' });
+        tags.createDiv({ cls: 'kbwb-subtitle', text: '标签 Top ' + Math.min(12, s.topTags.length) + '（点击转成搜索）' });
+        s.topTags.slice(0, 12).forEach(([name, n]) => {
+          const t = tags.createSpan({ cls: 'kbwb-tag', text: name + ' · ' + n });
+          t.addEventListener('click', () => {
+            view.searchText = name;
+            view.jumpToSearch = true; // 别还原滚动，要跳到搜索卡
+            view.render();
+          });
+        });
+      }
+
+      if (s.folders.length) {
+        const bars = body.createDiv({ cls: 'kbwb-bars' });
+        bars.createDiv({ cls: 'kbwb-subtitle', text: '各分区笔记数' });
+        const max = s.folders[0].count || 1;
+        for (const f of s.folders.slice(0, 8)) {
+          const r = bars.createDiv({ cls: 'kbwb-bar-row' });
+          r.createSpan({ cls: 'kbwb-bar-name', text: f.name });
+          const track = r.createDiv({ cls: 'kbwb-bar-track' });
+          const fill = track.createDiv({ cls: 'kbwb-bar-fill' });
+          fill.style.width = Math.max(3, Math.round(f.count / max * 100)) + '%';
+          r.createSpan({ cls: 'kbwb-bar-val', text: String(f.count) });
+        }
+      }
+    };
+
+    if (view.plugin.statsCache) paint(view.plugin.statsCache);
+    else view.skeleton(body, 2);
+    paint(await view.plugin.computeStats());
+}
+registerCard('stats', buildStatsCard);
+
+async function buildDueCard(view, grid) {
+    const c = view.card(grid, 'due', null);
+    const body = c.body;
+    view.skeleton(body, 3);
+    const all = await view.tasksForRender();
+    if (!view.containerEl.isConnected) return;
+    body.empty();
+    const today = todayStr();
+    const g = view.groupByDue(all, today);
+    const dated = g.overdue.length + g.today.length + g.soon.length + g.later.length;
+    if (!dated) {
+      view.empty(body, '没有带 📅 的未完成任务。写成「- [ ] 事项 📅 ' + today + '」就会出现在这里。', 'calendar-clock');
+      return;
+    }
+    // chip 用短文案：'逾期 2 条' 这种长法会钻到卡片顶部居中的抓手底下（audit 的 chrome 行当场抓到 9x8px 重叠）
+    c.setChip(g.overdue.length ? '逾期 ' + g.overdue.length : dated + ' 条');
+    const defs = [
+      ['overdue', '已逾期', 'clock'],
+      ['today', '今天到期', 'calendar-check'],
+      ['soon', '未来 14 天', 'calendar-days'],
+      ['later', '14 天以后', 'calendar'],
+    ];
+    const limit = clampInt(view.plugin.settings.taskLimit, 1, 500, 60);
+    for (const [key, label, icon] of defs) {
+      const list = g[key];
+      if (!list.length) continue;
+      const grp = body.createDiv({ cls: 'kbwb-due-group' + (key === 'overdue' ? ' is-overdue' : '') });
+      const head = grp.createDiv({ cls: 'kbwb-due-head' });
+      setIconOr(head.createSpan({ cls: 'kbwb-due-ico' }), icon, '·');
+      head.createSpan({ cls: 'kbwb-due-label', text: label });
+      head.createSpan({ cls: 'kbwb-due-count', text: String(list.length) });
+      const inner = grp.createDiv({ cls: 'kbwb-due-list' });
+      for (const t of list.slice(0, limit)) view.taskRow(inner, t);
+      if (list.length > limit) {
+        inner.createDiv({ cls: 'kbwb-count', text: '另有 ' + (list.length - limit) + ' 条未显示（设置里可调大上限）' });
+      }
+    }
+    if (g.undated > 0) {
+      body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '另有 ' + g.undated + ' 条未完成任务没写 📅 到期日' });
+    }
+}
+registerCard('due', buildDueCard);
+
+async function buildScratchCard(view, grid) {
+    const c = view.card(grid, 'scratch', null);
+    const body = c.body;
+    const p = String(view.plugin.settings.scratchPath || '每日笔记/速记.md');
+
+    const form = body.createDiv({ cls: 'kbwb-scratch-form' });
+    const input = form.createEl('input', {
+      cls: 'kbwb-input kbwb-scratch-input', type: 'text',
+      attr: { placeholder: '记一句，回车就存到 ' + p },
+    });
+    input.value = '';
+    const btn = form.createEl('button', { cls: 'kbwb-btn kbwb-scratch-go', text: '追加' });
+    const submit = async () => {
+      const text = String(input.value || '').trim();
+      if (!text) return;
+      btn.disabled = true;                       // 防连点写两遍
+      const done = await view.plugin.appendScratch(text);
+      btn.disabled = false;
+      if (!done) return;
+      input.value = '';
+      await view.refreshCard('scratch');         // 只重建这张卡，别整版重绘（滚动会跳）
+    };
+    btn.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') submit(); });
+
+    const listEl = body.createDiv({ cls: 'kbwb-scratch-list' });
+    view.skeleton(listEl, 2);
+    const lines = await view.plugin.readScratchLines();
+    if (!view.containerEl.isConnected) return;
+    listEl.empty();
+    if (!lines.length) {
+      view.empty(listEl, '速记本还是空的 —— 或者还没有这个文件。写一句回车就会自动创建：' + p, 'pencil');
+      return;
+    }
+    const show = clampInt(view.plugin.settings.scratchLimit, 1, 200, 12);
+    c.setChip(lines.length > show ? show + ' / ' + lines.length + ' 条' : lines.length + ' 条');
+    for (const ln of lines.slice(0, show)) {
+      const row = listEl.createDiv({ cls: 'kbwb-scratch-line' });
+      row.createSpan({ cls: 'kbwb-scratch-time', text: ln.stamp });
+      row.createSpan({ cls: 'kbwb-scratch-text', text: ln.text });
+      row.setAttr('title', ln.raw);
+    }
+    if (lines.length > show) {
+      listEl.createDiv({ cls: 'kbwb-count', text: '更早 ' + (lines.length - show) + ' 条在文件里（点标题栏 ⋯ 可把卡放大）' });
+    }
+}
+registerCard('scratch', buildScratchCard);
+
+async function buildTagsCard(view, grid) {
+    const c = view.card(grid, 'tags', null);
+    const body = c.body;
+    view.skeleton(body, 3);
+    const s = await view.plugin.computeStats();
+    if (!view.containerEl.isConnected) return;
+    body.empty();
+    const all = (s && s.topTags) || [];   // 全量排序标签（统计卡自己只切前 12，这里不切）
+    if (!view.tagSel) view.tagSel = [];
+    // 标签被删了就从选择里丢掉，别留悬空（与收藏/置顶同一套做法）
+    const alive = {};
+    for (const x of all) alive[x[0]] = true;
+    view.tagSel = view.tagSel.filter((n) => alive[n]);
+    if (!all.length) {
+      view.empty(body, '库里还没有标签。在笔记里写 #标签 就会被收到这里。', 'tags');
+      return;
+    }
+    c.setChip(view.tagSel.length ? '已选 ' + view.tagSel.length : all.length + ' 个');
+
+    const box = body.createDiv({ cls: 'kbwb-tagfilter' });
+    setIconOr(box.createSpan({ cls: 'kbwb-tagfilter-ico' }), 'search', '·');
+    const input = box.createEl('input', { cls: 'kbwb-input kbwb-tagfilter-input', type: 'text', attr: { placeholder: '过滤标签…' } });
+    input.value = view.tagQuery || '';
+
+    const listEl = body.createDiv({ cls: 'kbwb-taglist' });
+    const selBar = body.createDiv({ cls: 'kbwb-tagselbar' });
+    const resEl = body.createDiv({ cls: 'kbwb-tagres' });
+    const max = all[0][1] || 1;
+
+    /** 选中标签的笔记列表（都含 / 任一） */
+    const paintNotes = () => {
+      resEl.empty();
+      if (!view.tagSel.length || !view.tagMode) return;
+      const files = view.pickTagNotes(s.tagFiles, view.tagSel, view.tagMode);
+      resEl.createDiv({
+        cls: 'kbwb-subtitle',
+        text: (view.tagMode === 'all' ? '同时带这 ' : '带其中任一个的 ') + view.tagSel.length + ' 个标签 · ' + files.length + ' 篇',
+      });
+      if (!files.length) { view.empty(resEl, '没有同时满足的笔记。', 'tags'); return; }
+      const cap = 40;
+      files.slice(0, cap).forEach((f) => view.fileRow(resEl, f, null, 'kbwb-item'));
+      if (files.length > cap) resEl.createDiv({ cls: 'kbwb-count', text: '另有 ' + (files.length - cap) + ' 篇未显示' });
+    };
+
+    const paintBar = () => {
+      selBar.empty();
+      // chip 跟着选择走（原来只在建卡时设一次，选完标签 chip 还停在「N 个」）
+      c.setChip(view.tagSel.length ? '已选 ' + view.tagSel.length : all.length + ' 个');
+      if (!view.tagSel.length) { selBar.hide(); return; }
+      selBar.show();
+      selBar.createSpan({
+        cls: 'kbwb-tagsel-count',
+        text: '已选 ' + view.tagSel.length + '：' + view.tagSel.slice(0, 4).join('、') + (view.tagSel.length > 4 ? '…' : ''),
+      });
+      const mk = (label, fn) => {
+        const b = selBar.createEl('button', { cls: 'kbwb-btn kbwb-tagsel-btn' + (label === '清空' ? ' is-ghost' : ''), text: label });
+        b.addEventListener('click', fn);
+        return b;
+      };
+      mk('都含', () => { view.tagMode = 'all'; paintNotes(); });
+      mk('任一', () => { view.tagMode = 'any'; paintNotes(); });
+      mk('清空', () => { view.tagSel = []; view.tagMode = null; paint(); });
+    };
+
+    const paint = () => {
+      const q = String(view.tagQuery || '').trim().toLowerCase();
+      listEl.empty();
+      const list = q ? all.filter((x) => String(x[0]).toLowerCase().indexOf(q) >= 0) : all;
+      if (!list.length) { view.empty(listEl, '没有匹配的标签：' + q, 'tags'); paintBar(); return; }
+      for (const [name, n] of list) {
+        const sel = view.tagSel.indexOf(name) >= 0;
+        const row = listEl.createDiv({ cls: 'kbwb-tagrow' + (sel ? ' is-sel' : '') });
+        row.dataset.tag = name;
+        row.createSpan({ cls: 'kbwb-tagrow-name', text: name });
+        const track = row.createDiv({ cls: 'kbwb-tagrow-track' });
+        const fill = track.createDiv({ cls: 'kbwb-tagrow-fill' });
+        fill.style.width = Math.max(3, Math.round(n / max * 100)) + '%';
+        row.createSpan({ cls: 'kbwb-tagrow-count', text: String(n) });
+        row.setAttr('title', (sel ? '再点一下取消选择' : '点一下转搜索；Ctrl/⌘ 点或按住拖 = 多选') + ' #' + name);
+        row.addEventListener('click', (ev) => {
+          if (Date.now() - (view._mqEndedAt || 0) < 250) return;   // 框选刚结束的那一下 click
+          const additive = !!(ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey));
+          if (additive || view.tagSel.length) {
+            const j = view.tagSel.indexOf(name);
+            if (j >= 0) view.tagSel.splice(j, 1); else view.tagSel.push(name);
+            paint();
+            return;
+          }
+          view.searchText = name;
+          view.jumpToSearch = true;   // 与统计卡标签云同一条路径（顶栏遮挡已由 scroll-margin-top 解决）
+          view.render();
+        });
+      }
+      listEl.createDiv({ cls: 'kbwb-count kbwb-hint', text: '共 ' + list.length + ' 个 · 点一下转搜索 · Ctrl/⌘ 点或按住拖 = 框选多选' });
+      paintBar();
+      paintNotes();
+    };
+
+    input.addEventListener('input', () => { view.tagQuery = input.value || ''; paint(); });
+    listEl.addEventListener('pointerdown', (ev) => view.startTagMarquee(ev, c, listEl));
+    paint();
+}
+registerCard('tags', buildTagsCard);
+
+async function buildCalendarCard(view, grid) {
+    const c = view.card(grid, 'calendar', null);
+    const body = c.body;
+    if (!view.plugin.coreConfig) await view.plugin.loadConfigs();
+    const cfg = view.plugin.coreConfig || {};
+    const now = new Date();
+    if (!view.calCursor) view.calCursor = { y: now.getFullYear(), m: now.getMonth() };
+    const cur = view.calCursor;
+    const todayYmd = todayStr();
+    // 选中日：月历点某一天 = 看那天的待办（第三十二轮换了交互）。没点过就是今天。
+    // 故意放在 view 上而不是 data.json：这是浏览状态，不该因为换设备而"记住"。
+    if (!view.calSelected) view.calSelected = todayYmd;
+
+    c.setChip(cur.y + '·' + (cur.m + 1));
+    const nav = c.actions.createDiv({ cls: 'kbwb-cal-nav' });
+    const mkNav = (label, step, title) => {
+      const b = nav.createEl('button', { cls: 'kbwb-cal-navbtn', text: label, attr: { title: title } });
+      // 翻月只改 view.calCursor，而 calCursor 全文件只有这张卡读（2878-2879）⇒ 只重建这一张卡。
+      // 这里原来写的是 view.render()：整版重绘 14 张卡（JS 约 6-7ms，且所有节点换新），
+      // 用户真机反馈「在月份间切换的时候还是会有重载的问题，还是会跳」就是它 —— 别的卡被换掉，
+      // 各自滚动位置靠还原表兜，新内容高度一旦不同就被夹，看着就是「跳一下」。
+      // （统计卡标签云 / 标签总览那两处仍走整版 render()：它们要消费 jumpToSearch，是故意的。）
+      b.addEventListener('click', () => { step(); view.refreshCard('calendar'); });
+    };
+    mkNav('‹', () => { cur.m -= 1; if (cur.m < 0) { cur.m = 11; cur.y -= 1; } }, '上一月');
+    mkNav('本月', () => { cur.y = now.getFullYear(); cur.m = now.getMonth(); }, '回到本月');
+    mkNav('›', () => { cur.m += 1; if (cur.m > 11) { cur.m = 0; cur.y += 1; } }, '下一月');
+
+    // 一次渲染共用一份待办扫描（todosForRender 里缓存）：红点与当日清单要的是同一批数据
+    const todos = await view.plugin.todosForRender();
+    if (!view.containerEl.isConnected) return;
+    const openDaily = todos.openDaily || {};
+
+    // 选中日先算出来：格子的 is-sel 与底下那块清单要用同一个日期。
+    // 跨月翻日历时按"这个月的第几天"跟着走，并夹到该月的天数内（2 月没有 30 号）。
+    const selDay = clampInt(Number(String(view.calSelected).slice(8, 10)), 1,
+      new Date(cur.y, cur.m + 1, 0).getDate(), now.getDate());
+    const selDate = new Date(cur.y, cur.m, selDay);
+    const selYmd = ymd(selDate);
+
+    const head = body.createDiv({ cls: 'kbwb-cal-head' });
+    for (const w of ['一', '二', '三', '四', '五', '六', '日']) head.createSpan({ cls: 'kbwb-cal-wd', text: w });
+
+    const gridEl = body.createDiv({ cls: 'kbwb-cal-grid' });
+    for (const d of view.monthCells(cur.y, cur.m)) {
+      const cell = gridEl.createDiv({ cls: 'kbwb-cal-cell' + (d ? '' : ' is-blank') });
+      if (!d) { cell.createSpan({ cls: 'kbwb-cal-num', text: '' }); continue; }
+      const date = new Date(cur.y, cur.m, d);
+      const ymds = ymd(date);
+      cell.createSpan({ cls: 'kbwb-cal-num', text: String(d) });
+      const notes = view.plugin.dailyNotesFor(date);
+      const exists = notes.length > 0;
+      const todoCount = todos.openCountDaily[ymds] || 0;   // 计数在 todosForRender 里一次算好（原来每格扫一遍组 + filter 一遍 items）
+      if (ymds === todayYmd) cell.addClass('is-today');
+      if (exists) cell.addClass('is-has');
+      // 两个标记各占各的元素：● = 有日记（强调色），红点 = 有未完成待办
+      cell.createSpan({ cls: 'kbwb-cal-mark', text: exists ? '●' : '' });
+      if (openDaily[ymds]) {
+        cell.addClass('is-todo');
+        cell.createSpan({ cls: 'kbwb-cal-dot', text: '' });
+      }
+      if (d === selDay && ymds === selYmd) cell.addClass('is-sel');
+      const bits = [];
+      if (exists) bits.push('日记 ' + notes.length + ' 篇');
+      if (todoCount) bits.push('待办 ' + todoCount + ' 条');
+      cell.setAttr('title', ymds + '：点一下看当日待办' + (bits.length ? '（' + bits.join('｜') + '）' : '（还没有东西）'));
+      cell.addEventListener('click', () => {
+        view.calSelected = ymds;
+        // 待办卡的「每日」用的就是 calSelected ⇒ 只刷月历的话，待办卡会停在原来那天
+        //（等下一次整版重绘才跟上 = 看着像点了没反应）。两张一起刷，不碰库。
+        view.refreshTodoLinked();
+      });
+    }
+
+    /* 当日待办：点日期看到的就是这一块（不再弹新建笔记的框） */
+    const dayWrap = body.createDiv({ cls: 'kbwb-cal-day' });
+    dayWrap.dataset.date = selYmd;
+    const dayHead = dayWrap.createDiv({ cls: 'kbwb-cal-day-head' });
+    dayHead.createSpan({ cls: 'kbwb-cal-day-date', text: selYmd + ' ' + WEEKDAY_CN[selDate.getDay()] });
+    const dayTodos = todoSectionFor(todos.daily, selYmd);
+    const dayOpen = dayTodos ? dayTodos.items.filter((x) => !x.done).length : 0;
+    dayHead.createSpan({ cls: 'kbwb-cal-day-count', text: dayOpen ? '待办 ' + dayOpen : '无待办' });
+    const refreshCal = async () => { await view.refreshTodoLinked(); };
+    view.todoForm(dayWrap, 'daily', selYmd, '加一条到 ' + selYmd.slice(5) + '…', refreshCal);
+    const dayList = dayWrap.createDiv({ cls: 'kbwb-cal-day-list' });
+    if (!dayTodos || !dayTodos.items.length) {
+      dayList.createDiv({ cls: 'kbwb-count kbwb-hint', text: '这天还没有待办。' });
+    } else {
+      // 当日区只摊开前几条（窄卡高度有限，全清单在「待办」卡与文件里看）
+      const cap = Math.min(clampInt(view.plugin.settings.todoLimit, 1, 200, 20), 4);
+      for (const it of dayTodos.items.slice(0, cap)) view.todoRow(dayList, 'daily', it, refreshCal);
+      if (dayTodos.items.length > cap) {
+        dayList.createDiv({ cls: 'kbwb-count', text: '另有 ' + (dayTodos.items.length - cap) + ' 条（「待办」卡里看全）' });
+      }
+    }
+
+    const hint = body.createDiv({ cls: 'kbwb-count kbwb-hint' });
+    hint.createSpan({ text: '● = 有日记｜红点 = 有未完成待办｜日记位置：' + (cfg.dailyFolder || '（库根）') + ' · ' + (cfg.dailyFormat || 'YYYY-MM-DD') });
+
+    /* 新建笔记挪到这里了：卡片底部的按钮，走的还是原来那条 createDailyOn / DayNotesModal 链。
+       只把这一行钉在卡体下缘：窄卡里格子 + 当日清单很容易超出可视高度，不钉住的话
+       这个按钮要靠滚动才看得见（实测 dh 34 时它在折叠区外 258px）。
+       图例不放进来 —— sticky 那块每多一行，当日面板就被多盖住一行（audit 的 calBottom 会报）。 */
+    const bottom = body.createDiv({ cls: 'kbwb-cal-bottom' });
+    const foot = bottom.createDiv({ cls: 'kbwb-cal-foot' });
+    const newBtn = foot.createEl('button', {
+      cls: 'kbwb-btn kbwb-cal-new', text: '＋ 新建笔记',
+      attr: { title: '为选中的这天建笔记（已有就列出来，可再建一篇）' },
+    });
+    newBtn.addEventListener('click', async () => {
+      newBtn.disabled = true;
+      try { await view.plugin.openOrCreateDailyOn(selDate); }
+      finally { if (newBtn.isConnected) newBtn.disabled = false; }
+      if (view.containerEl.isConnected) await view.refreshCard('calendar');
+    });
+    // 用户 11-10：底部不要再写「笔记 N 篇」，直接把文件名摆出来，点一下就打开。
+    // （原来那个按钮还有个隐藏毛病：写着 N 篇却只打开 notesToday[0]。）
+    // 超过 3 篇才退回列表弹框 —— 那一行摆不下，也不该把 sticky 那块越撑越高（calBottom 会报）。
+    const notesToday = view.plugin.dailyNotesFor(selDate);
+    if (notesToday.length) {
+      const names = bottom.createDiv({ cls: 'kbwb-cal-notes' });
+      const capN = 3;
+      for (const f of notesToday.slice(0, capN)) {
+        const label = String(f.basename || (f.name || '').replace(/\.md$/i, '') || f.path);
+        const chip = names.createEl('button', {
+          cls: 'kbwb-cal-note', text: label,
+          attr: { title: '打开 ' + f.path },
+        });
+        chip.addEventListener('click', () => view.plugin.openFile(f));
+      }
+      if (notesToday.length > capN) {
+        const more = names.createEl('button', {
+          cls: 'kbwb-cal-note is-more', text: '另有 ' + (notesToday.length - capN) + ' 篇',
+          attr: { title: '这天一共 ' + notesToday.length + ' 篇，点开列表挑' },
+        });
+        more.addEventListener('click', () => new DayNotesModal(view.app, selYmd, notesToday, (res) => {
+          if (res && res.open) view.plugin.openFile(res.open);
+          else if (res && res.create) view.plugin.createDailyOn(selDate);
+        }).open());
+      }
+    }
+}
+registerCard('calendar', buildCalendarCard);
+
+async function buildWritingCard(view, grid) {
+    const c = view.card(grid, 'writing', null);
+    const body = c.body;
+    view.skeleton(body, 2);
+    const s = await view.plugin.computeStats();
+    if (!view.containerEl.isConnected) return;
+    body.empty();
+    const today = todayStr();
+    const log = view.plugin.writingLog || {};
+    const words = s && s.words;
+    if (!Number.isFinite(words)) {
+      view.empty(body, '写作量要算字数。设置 → 知识库工作台 → 打开「统计字数」即可。', 'trending-up');
+      return;
+    }
+    // 今天用当前值（快照可能还是早上的），历史用快照；两天的差才是"那天写了多少"
+    const valOf = (k) => (k === today ? words : log[k]);
+
+    const big = body.createDiv({ cls: 'kbwb-write-big' });
+    big.createSpan({ cls: 'kbwb-write-num', text: String(words) });
+    big.createSpan({ cls: 'kbwb-write-unit', text: '字（全库累计' + (s.wordsCapped ? '，按前 ' + s.wordsScanned + ' 篇估' : '') + '）' });
+
+    const keys = Object.keys(log).filter((k) => YMD_KEY.test(k)).sort();
+    const yest = shiftDayStr(today, -1);
+    const prevVal = valOf(yest);
+    const dRow = body.createDiv({ cls: 'kbwb-write-delta' });
+    if (!Number.isFinite(prevVal)) {
+      dRow.createSpan({ text: '还没有昨天的基线 —— 快照每天存一次，明天起这里就是「今天写了多少」' });
+    } else {
+      const dd = words - prevVal;
+      dRow.createSpan({ cls: 'kbwb-write-delta-num' + (dd < 0 ? ' is-neg' : ''), text: (dd > 0 ? '+' : '') + dd });
+      dRow.createSpan({ text: '字 · 昨天净增（相对 ' + yest + ' 的快照）' });
+    }
+
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const k = shiftDayStr(today, -i);
+      const a = valOf(k);
+      const b = valOf(shiftDayStr(k, -1));
+      const known = Number.isFinite(a) && Number.isFinite(b);
+      days.push({ k, label: String(Number(k.slice(5, 7))) + '/' + String(Number(k.slice(8, 10))), value: known ? a - b : null });
+    }
+    const known = days.filter((x) => x.value !== null);
+    if (!known.length) {
+      view.empty(body, '要攒两天基线才有柱子。快照最多留 ' + clampInt(view.plugin.settings.writingKeep, 7, 730, 120) + ' 天（当前 ' + keys.length + ' 天）。', 'trending-up');
+      c.setChip(keys.length + ' 天基线');
+      return;
+    }
+    const bars = body.createDiv({ cls: 'kbwb-write-bars' });
+    bars.createDiv({ cls: 'kbwb-subtitle', text: '近 7 天每天净增' });
+    const max = Math.max.apply(null, known.map((x) => Math.abs(x.value)).concat([1]));
+    for (const d of days) {
+      const r = bars.createDiv({ cls: 'kbwb-write-bar-row' });
+      r.createSpan({ cls: 'kbwb-write-bar-label', text: d.label });
+      if (d.value === null) {
+        // 「无基线」是文字，绝不能塞进轨道里：.kbwb-write-bar-track 只有 6px 且 overflow:hidden，
+        // 9.5px 字体的行盒实测 12px ⇒ 上下各切掉 ~3px（真浏览器量到「被切 7px」），
+        // 用户截图里那排残缺的字就是这个。轨道只属于真有柱子的那些天。
+        r.createSpan({ cls: 'kbwb-write-bar-none', text: '无基线' });
+      } else {
+        const track = r.createDiv({ cls: 'kbwb-write-bar-track' });
+        const fill = track.createDiv({ cls: 'kbwb-write-bar-fill' + (d.value < 0 ? ' is-neg' : '') });
+        fill.style.width = Math.max(3, Math.round(Math.abs(d.value) / max * 100)) + '%';
+        fill.setAttr('title', d.k + '：' + d.value + ' 字');
+      }
+      r.createSpan({ cls: 'kbwb-write-bar-val', text: d.value === null ? '—' : (d.value > 0 ? '+' + d.value : String(d.value)) });
+    }
+    const week = known.reduce((n, x) => n + x.value, 0);
+    c.setChip('近 7 天 ' + (week > 0 ? '+' : '') + week + ' 字');
+}
+registerCard('writing', buildWritingCard);
+
+async function buildTodosCard(view, grid) {
+    const c = view.card(grid, 'todos', null);
+    const body = c.body;
+    const todos = await view.plugin.todosForRender();
+    if (!view.containerEl.isConnected) return;
+
+    let mode = view.todosMode || 'daily';
+    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
+    const paint = (id) => {
+      mode = id;
+      view.todosMode = id;
+      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.m === id));
+      body.empty();
+      const isDaily = id === 'daily';
+      const now = new Date();
+      // 周键走 todosWeekKey（点「‹ 上一周」改的就是它）：
+      // 之前这里用 isoWeekKey(now)，翻了周界面还在本周 —— 状态改了个寂寞。
+      if (!view.todosWeekKey) view.todosWeekKey = isoWeekKey(now);
+      const key = isDaily ? (view.calSelected || todayStr()) : view.todosWeekKey;
+      const which = isDaily ? 'daily' : 'weekly';
+      const sections = isDaily ? todos.daily : todos.weekly;
+      const sec = todoSectionFor(sections, key);
+      const items = sec ? sec.items : [];
+      const open = items.filter((x) => !x.done).length;
+      c.setChip(open ? '待办 ' + open : (items.length ? '已清空' : ''));
+
+      const head = body.createDiv({ cls: 'kbwb-todo-head' });
+      head.createSpan({
+        cls: 'kbwb-todo-when',
+        text: isDaily ? key + ' ' + WEEKDAY_CN[ymdToDate(key).getDay()]
+          : key + '｜' + weekSpanText(key),
+      });
+      if (isDaily && key !== todayStr()) {
+        const back = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-today', text: '回今天' });
+        back.addEventListener('click', () => { view.calSelected = todayStr(); view.refreshCard('todos'); view.refreshCard('calendar'); });
+      }
+      if (!isDaily) {
+        const prev = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-w', text: '‹ 上一周', attr: { title: '看上一周（周一起算）' } });
+        prev.addEventListener('click', () => { view.todosWeekKey = shiftWeekKey(key, -1); view.refreshCard('todos'); });
+        if (key !== isoWeekKey(now)) {
+          const backW = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-today', text: '回本周' });
+          backW.addEventListener('click', () => { view.todosWeekKey = isoWeekKey(new Date()); view.refreshCard('todos'); });
+        }
+      }
+      const openFile = head.createEl('button', {
+        cls: 'kbwb-btn kbwb-todo-open', text: '打开文件',
+        attr: { title: '在编辑器里打开 ' + view.plugin.todoFilePath(which) + '（分组标题就是 ' + (isDaily ? '日期' : 'ISO 周键') + '，可以直接手改）' },
+      });
+      openFile.addEventListener('click', () => view.plugin.openTodoFile(which));
+
+      const listEl = body.createDiv({ cls: 'kbwb-todo-list' });
+      const after = async () => {
+        view.plugin._todosShared = null;
+        await view.refreshTodoLinked();           // 红点与 chip 跟着这条待办的增/勾/删走
+      };
+      view.todoForm(listEl, which, key,
+        isDaily ? '加一条到 ' + key.slice(5) + '…' : '加一条到 ' + key + '…', after);
+      if (!items.length) {
+        view.empty(listEl, isDaily
+          ? '这天还没有待办。写一条，回车就存进「' + view.plugin.todoFilePath('daily') + '」。'
+          : '本周还没有待办。周一起算，存进「' + view.plugin.todoFilePath('weekly') + '」。', 'list-checks');
+        body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '两篇清单直接在 Obsidian 里也能改｜' + view.plugin.todoFilePath('daily') + ' · ' + view.plugin.todoFilePath('weekly') });
+        return;
+      }
+      const cap = clampInt(view.plugin.settings.todoLimit, 1, 200, 20);
+      for (const it of items.slice(0, cap)) view.todoRow(listEl, which, it, after);
+      if (items.length > cap) {
+        listEl.createDiv({ cls: 'kbwb-count', text: '另有 ' + (items.length - cap) + ' 条在文件里' });
+      }
+      const done = items.length - open;
+      body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '共 ' + items.length + ' 条｜已勾 ' + done + '｜文件：' + view.plugin.todoFilePath(which) });
+    };
+
+    for (const [id, label] of [['daily', '每日'], ['weekly', '每周']]) {
+      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label });
+      b.dataset.m = id;
+      b.addEventListener('click', () => paint(id));
+    }
+    if (!view.todosWeekKey) view.todosWeekKey = isoWeekKey(new Date());
+    paint(mode);
+}
+registerCard('todos', buildTodosCard);
 
 /* ================================================================ 视图 */
 
@@ -1609,9 +2603,9 @@ class WorkbenchView extends ItemView {
         for (const slot of layout) {
           if (!slot.on) continue;
           if (slot.collapsed) { this.buildCollapsedCard(grid, slot); continue; }
-          const fn = BUILDERS[slot.id];
-          if (!fn || typeof this[fn] !== 'function') continue;
-          await this[fn](grid);
+          const unit = cardUnit(this, slot.id);
+          if (!unit) continue;
+          await unit.build(grid);
         }
         this.buildHiddenBar(grid);
         // —— 换入：同一个同步块内摘旧插新，中间不触发绘制，滚动位置不动 ——
@@ -1968,33 +2962,6 @@ class WorkbenchView extends ItemView {
 
   /* ---------------------------------------------- 搜索 */
 
-  buildSearchCard(grid) {
-    const c = this.card(grid, 'search', null);
-    c.setChip(this.searchText ? '搜索中…' : null);
-    this.searchChip = c.setChip;
-
-    const box = c.body.createDiv({ cls: 'kbwb-search' });
-    setIcon(box.createSpan({ cls: 'kbwb-search-icon' }), 'search');
-    const input = box.createEl('input', {
-      cls: 'kbwb-input', type: 'text', placeholder: '搜索整个知识库：标题、小标题、标签、正文…',
-    });
-    const kbd = box.createDiv({ cls: 'kbwb-kbd' });
-    kbd.createSpan({ text: 'Enter' });
-    kbd.createSpan({ text: 'Esc' });
-    this.inputEl = input;
-    input.value = this.searchText;
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { this.searchText = ''; input.value = ''; this.clearResults(); }
-      if (e.key === 'Enter') { const first = this.resultsEl.querySelector('.kbwb-res'); if (first) first.click(); }
-    });
-    const run = debounce(() => this.runSearch(), 220, true);
-    input.addEventListener('input', () => { this.searchText = input.value; run(); });
-
-    this.resultsEl = c.body.createDiv({ cls: 'kbwb-results' });
-    if (this.searchText) this.runSearch();
-    else this.clearResults();
-  }
-
   clearResults() {
     if (!this.resultsEl) return;
     this.resultsEl.empty();
@@ -2063,41 +3030,6 @@ class WorkbenchView extends ItemView {
 
   /* ---------------------------------------------- 快捷新建 */
 
-  buildQuickCard(grid) {
-    const c = this.card(grid, 'quick', null);
-    const tplCount = this.plugin.listTemplates().length;
-    c.setChip(tplCount ? '模板 ' + tplCount + ' 个' : '未设模板目录');
-    const row = c.body.createDiv({ cls: 'kbwb-btns' });
-
-    const mk = (icon, label, fn, title) => {
-      const b = row.createEl('button', { cls: 'kbwb-btn', attr: title ? { title: title } : {} });
-      setIcon(b.createSpan({ cls: 'kbwb-btn-icon' }), icon);
-      b.createSpan({ cls: 'kbwb-btn-text', text: label });
-      b.addEventListener('click', () => { fn(); });
-      return b;
-    };
-
-    mk('calendar-days', '今日笔记', () => this.plugin.createDailyNote(), '按「日记」核心插件的文件夹与格式创建或打开今日笔记');
-    mk('calendar-minus', '昨日笔记', () => this.plugin.openDailyOffset(-1), '直接打开昨天的日记（不存在则提示）');
-    mk('file-plus', '新建笔记', () => this.newNoteWithTemplates(), '填标题 + 从模板目录里选一个模板（也可以当场新增模板）');
-    mk('layout-template', '从模板新建', () => this.plugin.pickTemplateFlow(), '输入式挑模板（边打字边过滤），选中即建');
-    mk('file-plus', '新增模板', () => this.newTemplateFlow(), '在同一个模板目录下新建一个模板文件');
-
-    for (const b of (this.plugin.settings.quickButtons || [])) {
-      if (!b || !b.label) continue;
-      mk('plus', b.label, () => this.plugin.createNoteFlow({
-        folder: b.folder || this.plugin.settings.newNoteFolder,
-        template: b.template,
-        suggest: b.prefix ? moment().format('YYYYMMDD-HHmm') : '',
-      }), (b.template ? '模板：' + b.template : '空白笔记') + (b.folder ? ' ｜ 位置：' + b.folder : ''));
-    }
-
-    const add = row.createEl('button', { cls: 'kbwb-btn kbwb-btn-ghost', attr: { title: '在插件设置里增删按钮' } });
-    setIcon(add.createSpan({ cls: 'kbwb-btn-icon' }), 'settings-2');
-    add.createSpan({ cls: 'kbwb-btn-text', text: '自定义按钮' });
-    add.addEventListener('click', () => this.plugin.openSettings());
-  }
-
   /** 新建笔记：标题 + 模板列表（列表里就能当场新增模板），确认后按所选模板建 */
   async newNoteWithTemplates() {
     const res = await this.plugin.promptNewNote({
@@ -2126,28 +3058,6 @@ class WorkbenchView extends ItemView {
 
   /* ---------------------------------------------- 收藏 */
 
-  buildPinnedCard(grid) {
-    const pins = this.plugin.pinnedPaths();
-    const sticks = this.plugin.stuckPaths().filter((p) => pins.indexOf(p) >= 0);
-    const rest = pins.filter((p) => sticks.indexOf(p) < 0);
-    // chip 要短：抓手常驻卡顶正中，chip 太长会钻到它底下（实测 "置顶 2 · 共 2 篇" 会压 25×8px）
-    const c = this.card(grid, 'pinned', pins.length
-      ? (sticks.length ? '置顶 ' + sticks.length : pins.length + ' 篇')
-      : null);
-    if (!pins.length) {
-      this.empty(c.body, '任意笔记行右侧点 ★ 收藏到这里；收藏后点 📌 置顶 —— 置顶的钉在卡片顶上，滚动也不会被推走。', 'star');
-      return;
-    }
-    if (sticks.length) {
-      const strip = c.body.createDiv({ cls: 'kbwb-sticky' });
-      for (const path of sticks) this.pinRow(strip, path, true);
-    }
-    if (rest.length) {
-      const list = c.body.createDiv({ cls: 'kbwb-pinlist' });
-      for (const path of rest) this.pinRow(list, path, false);
-    }
-  }
-
   /** 收藏卡里的一行：★ 取消收藏 + 📌 置顶开关 */
   pinRow(host, path, stuck) {
     const f = this.app.vault.getFileByPath(normalizePath(path));
@@ -2174,38 +3084,6 @@ class WorkbenchView extends ItemView {
 
   /* ---------------------------------------------- 最近编辑 / 打开 */
 
-  buildRecentCard(grid) {
-    const c = this.card(grid, 'recent', null);
-    let mode = this.plugin.recentMode || 'edited';
-    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
-    const fill = (id) => {
-      c.body.empty();
-      const list = id === 'opened' ? this.plugin.recentOpened()
-        : id === 'review' ? this.plugin.reviewPicks()
-          : this.plugin.recentEdited();
-      c.setChip(list.length + ' 篇');
-      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.m === id));
-      if (!list.length) {
-        this.empty(c.body, id === 'opened' ? '还没有打开记录：打开几篇笔记后这里就有内容了。'
-          : id === 'review' ? '库里还没有 14 天以上的旧笔记。'
-            : '这个库还没有 Markdown 笔记。', 'history');
-        return;
-      }
-      for (const item of list) {
-        const f = item.file || this.app.vault.getFileByPath(normalizePath(item.path));
-        if (!f) continue;
-        const note = id === 'review' ? '已 ' + Math.floor((Date.now() - f.stat.mtime) / 86400000) + ' 天未动' : relTime(item.time);
-        this.fileRow(c.body, f, note, 'kbwb-item');
-      }
-    };
-    for (const [id, label] of [['edited', '编辑'], ['opened', '打开'], ['review', '回顾']]) {
-      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label });
-      b.dataset.m = id;
-      b.addEventListener('click', () => { mode = id; this.plugin.recentMode = id; fill(id); });
-    }
-    fill(mode);
-  }
-
   /* ---------------------------------------------- 任务 */
 
   /** 一次 render 里两张卡（任务 + 到期日历）要的是同一批任务：合并成一次扫描。
@@ -2215,101 +3093,6 @@ class WorkbenchView extends ItemView {
     const t = await this.plugin.collectTasks();
     this._tasksShared = t;
     return t;
-  }
-
-  async buildTaskCard(grid) {
-    const c = this.card(grid, 'tasks', '扫描中…');
-    const body = c.body;
-    this.skeleton(body, 4);
-
-    const all = await this.tasksForRender();
-    if (!this.containerEl.isConnected) return;
-    body.empty(); // 骨架条必须清掉，否则会一直闪在卡片最上面（实测 bug）
-    const today = todayStr();
-    const t0 = startOfToday();
-    const counts = {
-      open: all.filter((t) => !t.done).length,
-      today: all.filter((t) => !t.done && isTodayTask(t, today, t0)).length,
-      overdue: all.filter((t) => !t.done && t.isOverdue).length,
-      done: all.filter((t) => t.doneToday).length,
-    };
-
-    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
-    const defs = [['open', '未完成'], ['today', '今天'], ['overdue', '逾期'], ['done', '今天完成']];
-
-    // 今日进度：今天勾掉的 / (今天勾掉的 + 今天待办)
-    const todayOpen = counts.today;
-    const todayAll = counts.done + todayOpen;
-    const progress = c.body.createDiv({ cls: 'kbwb-progress' });
-    const pHead = progress.createDiv({ cls: 'kbwb-progress-head' });
-    pHead.createSpan({ cls: 'kbwb-progress-label', text: '今日进度' });
-    pHead.createSpan({ cls: 'kbwb-progress-val', text: counts.done + ' / ' + todayAll });
-    const track = progress.createDiv({ cls: 'kbwb-progress-track' });
-    const fillEl = track.createDiv({ cls: 'kbwb-progress-fill' });
-    fillEl.style.width = todayAll ? Math.max(2, Math.round(counts.done / todayAll * 100)) + '%' : '0%';
-
-    const listWrap = body.createDiv({ cls: 'kbwb-task-list' });
-
-    const st = this.plugin.lastTaskStats || { empty: 0, template: 0, dup: 0 };
-    const ignoredBits = [];
-    if (st.template) ignoredBits.push('模板 ' + st.template);
-    if (st.empty) ignoredBits.push('空 ' + st.empty);
-    if (st.dup) ignoredBits.push('重复 ' + st.dup);
-    if (ignoredBits.length) {
-      const hint = body.createDiv({ cls: 'kbwb-count kbwb-hint' });
-      hint.createSpan({ text: '已忽略 ' + (st.template + st.empty + st.dup) + ' 条（' + ignoredBits.join(' · ') + '）' });
-      const excl = (this.plugin.settings.taskExclude || '').trim();
-      if (excl) hint.createSpan({ cls: 'kbwb-hint-dim', text: ' ｜ 排除目录：' + excl });
-    }
-
-    const paint = (id) => {
-      listWrap.empty();
-      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.f === id));
-      c.setChip('共 ' + all.length + ' 条');
-      const list = all.filter((t) => {
-        if (id === 'open') return !t.done;
-        if (id === 'today') return !t.done && isTodayTask(t, today, t0);
-        if (id === 'overdue') return !t.done && t.isOverdue;
-        return t.doneToday;
-      });
-      if (!list.length) {
-        this.empty(listWrap, id === 'open' ? '没有未完成任务，很清爽。'
-          : id === 'today' ? '今天没有到期任务。判定口径：📅 到期日或 ⏳ 计划日 = 今天、带 #today、正文含 ' + today + '、或文件名/路径含 ' + today + '。'
-          : id === 'overdue' ? '没有逾期任务（按 📅 到期日判断）。'
-          : '今天还没有勾掉的任务。',
-          id === 'overdue' ? 'clock' : 'circle-check-big');
-        return;
-      }
-      let shown = 0, currentFile = null;
-      for (const t of list) {
-        if (shown >= this.plugin.settings.taskLimit) break;
-        if (t.file.path !== currentFile) {
-          currentFile = t.file.path;
-          const h = listWrap.createDiv({ cls: 'kbwb-task-file' });
-          const link = h.createSpan({ cls: 'kbwb-task-file-name', text: dirName(t.file.path) });
-          link.addEventListener('click', () => this.plugin.openFile(t.file));
-          h.createSpan({ cls: 'kbwb-task-file-path', text: folderOf(t.file.path) });
-          h.createSpan({ cls: 'kbwb-time', text: relTime(t.file.stat.mtime) });
-        }
-        this.taskRow(listWrap, t);
-        shown++;
-      }
-      if (list.length > shown) {
-        listWrap.createDiv({ cls: 'kbwb-count', text: '另有 ' + (list.length - shown) + ' 条未显示（设置里可调大上限）' });
-      }
-    };
-
-    for (const [id, label] of defs) {
-      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label + ' ' + counts[id] });
-      b.dataset.f = id;
-      b.addEventListener('click', () => {
-        this.taskFilter = id;
-        this.plugin.settings.taskFilter = id;
-        this.plugin.saveSettings();
-        paint(id);
-      });
-    }
-    paint(this.taskFilter);
   }
 
   taskRow(body, t) {
@@ -2340,284 +3123,9 @@ class WorkbenchView extends ItemView {
 
   /* ---------------------------------------------- 知识库结构 */
 
-  buildNavCard(grid) {
-    const tree = this.plugin.folderTree();
-    const c = this.card(grid, 'nav', tree.length ? tree.length + ' 个分区' : null);
-    if (!tree.length) { this.empty(c.body, '库里还没有笔记。', 'folder-tree'); return; }
-
-    const renderLevel = (host, nodes, depth) => {
-      for (const node of nodes) {
-        const row = host.createDiv({ cls: 'kbwb-folder' });
-        const twisty = row.createDiv({ cls: 'kbwb-twisty' });
-        if (node.children.length || node.files.length) {
-          setIcon(twisty, 'chevron-right');
-          if (this.expanded.has(node.path)) twisty.addClass('is-open');
-        } else {
-          twisty.addClass('is-leaf');
-        }
-        const glyph = row.createSpan({ cls: 'kbwb-folder-glyph' });
-        setIcon(glyph, depth === 0 ? 'library' : 'folder');
-        const name = row.createSpan({ cls: 'kbwb-folder-name', text: node.name });
-        name.setAttr('title', '打开该文件夹里最新的一篇');
-        row.createSpan({ cls: 'kbwb-chip kbwb-chip-soft', text: String(node.count) });
-        name.addEventListener('click', (e) => { e.stopPropagation(); this.plugin.openFolderFirst(node); });
-
-        row.addEventListener('click', () => {
-          // 有子目录或有笔记：点行即展开；空目录才去打开
-          if (!node.children.length && !node.files.length) { this.plugin.openFolderFirst(node); return; }
-          if (this.expanded.has(node.path)) this.expanded.delete(node.path);
-          else this.expanded.add(node.path);
-          c.body.empty();
-          renderLevel(c.body, tree, 0);
-        });
-
-        if (this.expanded.has(node.path)) {
-          const sub = host.createDiv({ cls: 'kbwb-sub' });
-          if (node.children.length) renderLevel(sub, node.children, depth + 1);
-          for (const f of node.files.slice(0, 5)) {
-            const fr = sub.createDiv({ cls: 'kbwb-fileleaf' });
-            fr.createSpan({ cls: 'kbwb-fileleaf-name', text: f.basename });
-            fr.createSpan({ cls: 'kbwb-time', text: relTime(f.stat.mtime) });
-            fr.addEventListener('click', () => this.plugin.openFile(f));
-          }
-        }
-      }
-    };
-    renderLevel(c.body, tree, 0);
-  }
-
   /* ---------------------------------------------- 笔记体检 */
 
-  buildHygieneCard(grid) {
-    const h = this.plugin.computeHygiene();
-    const total = h.empty.length + h.untagged.length + h.orphan.length;
-    const c = this.card(grid, 'hygiene', total ? total + ' 项待整理' : '干净');
-    const body = c.body;
-
-    /* ---- 第二十二轮：全盘扫描 —— 拿磁盘（文件系统）和体检卡（缓存）对账 ---- */
-    const scan = body.createDiv({ cls: 'kbwb-scan' });
-    const row = scan.createDiv({ cls: 'kbwb-scan-row' });
-    const dirInput = row.createEl('input', { cls: 'kbwb-input kbwb-scan-dir', type: 'text', attr: { placeholder: '目录（留空 = 整库）' } });
-    dirInput.value = this.plugin.settings.scanRoot || '';
-    const runBtn = row.createEl('button', { cls: 'kbwb-btn kbwb-scan-run', text: '全盘扫描' });
-    const stopBtn = row.createEl('button', { cls: 'kbwb-btn kbwb-scan-stop', text: '停止' });
-    stopBtn.hide();
-    const status = scan.createDiv({ cls: 'kbwb-scan-status' });
-    const outEl = scan.createDiv({ cls: 'kbwb-scan-out' });
-
-    const groups = [
-      { key: 'empty', icon: 'file-x', label: '近空笔记', hint: '≤ 320 字节，基本只有骨架', list: h.empty },
-      { key: 'untagged', icon: 'tag', label: '无标签', hint: '没有 YAML tags 也没有 #标签', list: h.untagged },
-      { key: 'orphan', icon: 'unlink', label: '无入链', hint: '没有任何笔记链到它', list: h.orphan },
-    ];
-
-    const wrap = body.createDiv({ cls: 'kbwb-hygiene' });
-    for (const g of groups) {
-      const col = wrap.createDiv({ cls: 'kbwb-hy-col' });
-      const head = col.createDiv({ cls: 'kbwb-hy-head' });
-      const ico = head.createSpan({ cls: 'kbwb-hy-icon' });
-      setIcon(ico, g.icon);
-      head.createSpan({ cls: 'kbwb-hy-label', text: g.label });
-      head.createSpan({ cls: 'kbwb-hy-count' + (g.list.length ? '' : ' is-zero'), text: String(g.list.length) });
-      col.createDiv({ cls: 'kbwb-hy-hint', text: g.hint });
-
-      if (!g.list.length) {
-        col.createDiv({ cls: 'kbwb-hy-ok', text: '没有' });
-        continue;
-      }
-      const listEl = col.createDiv({ cls: 'kbwb-hy-list' });
-      const render = (limit) => {
-        listEl.empty();
-        for (const f of g.list.slice(0, limit)) {
-          const row = listEl.createDiv({ cls: 'kbwb-hy-row' });
-          row.createSpan({ cls: 'kbwb-hy-name', text: f.basename });
-          row.createSpan({ cls: 'kbwb-time', text: folderOf(f.path) || '根目录' });
-          row.setAttr('title', f.path);
-          row.addEventListener('click', () => this.plugin.openFile(f));
-        }
-        if (g.list.length > limit) {
-          const more = listEl.createDiv({ cls: 'kbwb-hy-more', text: '展开全部 ' + g.list.length + ' 篇' });
-          more.addEventListener('click', () => render(g.list.length));
-        }
-      };
-      render(4);
-    }
-
-    /* 全盘扫描的控件在卡片最上面（下面紧跟三份缓存清单）——
-       按钮如果放在清单底下，卡体一滚动就看不见它了，等于没有。 */
-    const normRoot = () => String(dirInput.value || '').trim().replace(/^\/+|\/+$/g, '');
-    const GROUPS = [
-      ['notIndexed', '磁盘上有、Obsidian 没索引', '在隐藏目录 / 以 . 开头 / 被「已排除的文件」挡掉 ⇒ 体检卡永远看不见它'],
-      ['noCache', '索引里有、metadata 缓存没上', '这篇的标签与链接在体检里等于不存在（刚写入或库还没解析完）'],
-      ['tagMissed', '缓存说没标签，正文里其实有', '常见于标签被代码块包住、或写法不被 Obsidian 认'],
-      ['tagExtra', '缓存说有标签，自己解析没找到', '两边口径不一致，报出来供核对'],
-      ['orphanDiff', '缓存说没人链它，正文里其实链了', '入链只在扫描范围内统计（扫子目录时这里会偏多）'],
-    ];
-
-    const paintResult = () => {
-      outEl.empty();
-      const r = this.plugin.lastScan;
-      if (!r) { status.hide(); return; }
-      status.show();
-      const bits = ['磁盘 ' + r.disk + ' 篇 · 已看 ' + r.scanned + ' 篇 · ' + r.seconds + 's'];
-      if (r.dirs) bits.push('走过 ' + r.dirs + ' 个目录');
-      if (r.root && r.root !== '（整库）') bits.push('范围 ' + r.root);
-      if (r.capped) bits.push('超上限被截断');
-      if (r.stopped) bits.push('已手动停止');
-      // 磁盘比索引少 = 磁盘列表没列全（正常情况下磁盘 ⊇ 索引：隐藏/被排除的文件只在磁盘上）。
-      // 真机那次"磁盘 1 篇"就是这个形状 —— 写出来，别再靠人猜是扫描坏了还是库真的空了。
-      if (r.lessThanIndex) bits.push('注意：比索引少 ' + r.lessThanIndex + ' 篇，磁盘列表可能没列全');
-      if (r.error) bits.push(r.error);
-      status.setText(bits.join(' ｜ '));
-      if (r.error) return;
-      const total = GROUPS.reduce((n, g) => n + r[g[0]].length, 0);
-      if (!total) {
-        this.empty(outEl, '没发现漏掉的：磁盘上的 .md 都被索引了，标签与入链两边一致。', 'scan-line');
-      } else {
-        for (const [key, label, hint] of GROUPS) {
-          const list = r[key];
-          if (!list.length) continue;
-          const col = outEl.createDiv({ cls: 'kbwb-scan-group' });
-          const head = col.createDiv({ cls: 'kbwb-scan-head' });
-          head.createSpan({ cls: 'kbwb-scan-label', text: label });
-          head.createSpan({ cls: 'kbwb-scan-count', text: String(list.length) });
-          col.createDiv({ cls: 'kbwb-scan-hint', text: hint });
-          const inner = col.createDiv({ cls: 'kbwb-scan-list' });
-          const render2 = (limit) => {
-            inner.empty();
-            for (const it of list.slice(0, limit)) {
-              const line = inner.createDiv({ cls: 'kbwb-scan-line' + (it.file ? ' is-openable' : '') });
-              const base = it.path.slice(it.path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
-              line.createSpan({ cls: 'kbwb-scan-name', text: it.file ? it.file.basename : base });
-              line.createSpan({ cls: 'kbwb-time', text: folderOf(it.path) || '根目录' });
-              line.setAttr('title', it.path + (it.file ? '' : '（Obsidian 没索引它，点开无效）'));
-              if (it.file) line.addEventListener('click', () => this.plugin.openFile(it.file));
-            }
-            if (list.length > limit) {
-              const more = inner.createDiv({ cls: 'kbwb-hy-more', text: '展开全部 ' + list.length + ' 条' });
-              more.addEventListener('click', () => render2(list.length));
-            }
-          };
-          render2(5);
-        }
-      }
-      const clr = outEl.createEl('button', { cls: 'kbwb-btn kbwb-scan-clear', text: '清除结果' });
-      clr.addEventListener('click', () => { this.plugin.clearScan(); paintResult(); });
-    };
-
-    dirInput.addEventListener('input', () => { this.plugin.settings.scanRoot = normRoot(); this.plugin.saveSettings(); });
-
-    runBtn.addEventListener('click', async () => {
-      if (this.plugin.scanRunning) return;
-      this.plugin.scanRunning = true;
-      this.plugin.settings.scanRoot = normRoot();
-      this.plugin.saveSettings();
-      runBtn.disabled = true;
-      runBtn.setText('扫描中…');
-      stopBtn.show();
-      status.show();
-      status.setText('扫描中…');
-      const r = await this.plugin.fullScan(
-        (n, total) => { status.setText('已看 ' + n + ' / ' + total + ' 篇…'); },
-        () => !this.plugin.scanRunning
-      );
-      this.plugin.scanRunning = false;
-      if (!this.containerEl.isConnected) return;
-      runBtn.disabled = false;
-      runBtn.setText('全盘扫描');
-      stopBtn.hide();
-      paintResult();
-      if (!r.error) {
-        new Notice('全盘扫描：磁盘 ' + r.disk + ' 篇，发现 ' +
-          (r.notIndexed.length + r.noCache.length + r.tagMissed.length + r.tagExtra.length + r.orphanDiff.length) + ' 处不一致');
-      }
-    });
-    stopBtn.addEventListener('click', () => { this.plugin.scanRunning = false; });
-
-    paintResult();
-  }
-
   /* ---------------------------------------------- 库统计 */
-
-  async buildStatsCard(grid) {
-    const c = this.card(grid, 'stats', null);
-    const body = c.body;
-    const paint = (s) => {
-      if (!this.containerEl.isConnected) return;
-      body.empty();
-      c.setChip(String(s.md) + ' 篇');
-      const wrap = body.createDiv({ cls: 'kbwb-stats' });
-      const animate = !this.statsAnimated;
-      const cell = (label, value, note) => {
-        const d = wrap.createDiv({ cls: 'kbwb-stat' });
-        const v = d.createDiv({ cls: 'kbwb-stat-v' });
-        // 数字与单位拆开：等宽字体下整串 "18.4 MB" 太宽，会把格子挤爆
-        const m = String(value).match(/^([\d.,]+)(\s+\S.*)$/);
-        const num = v.createSpan({ cls: 'kbwb-stat-num', text: m ? m[1] : String(value) });
-        if (m) v.createSpan({ cls: 'kbwb-stat-unit', text: m[2].trim() });
-        if (animate) this.countUp(num, num.textContent);
-        d.createDiv({ cls: 'kbwb-stat-l', text: label });
-        if (note) d.createDiv({ cls: 'kbwb-stat-n', text: note });
-      };
-      cell('笔记', String(s.md), s.nonMd ? '附件/其他 ' + s.nonMd : '全库 ' + s.total + ' 个文件');
-      cell('今日新增', String(s.todayNew));
-      cell('今日修改', String(s.todayEdit));
-      cell('7 天活跃', String(s.week), '日均 ' + (s.week / 7).toFixed(1) + ' 篇');
-      cell('标签', String(s.tagCount), s.topTags.length ? '最热 #' + s.topTags[0][0] + ' × ' + s.topTags[0][1] : '暂无标签');
-      cell('分区', String(s.folders.length), s.folders.length ? '最大 ' + s.folders[0].name : '平铺在根目录');
-      cell('容量', fmtSize(s.bytes));
-      if (this.plugin.settings.showWordCount) {
-        cell('字数', s.words === null ? '—' : (s.words >= 10000 ? (s.words / 10000).toFixed(1) + ' 万' : String(s.words)), '估算');
-      }
-      this.statsAnimated = true;
-
-      // 近 7 天火花条
-      if (s.hist7 && s.hist7.length) {
-        const spark = body.createDiv({ cls: 'kbwb-spark' });
-        spark.createDiv({ cls: 'kbwb-spark-label', text: '近 7 天' });
-        const bars = spark.createDiv({ cls: 'kbwb-spark-bars' });
-        const max = Math.max.apply(null, s.hist7.concat([1]));
-        s.hist7.forEach((v, i) => {
-          const b = bars.createDiv({ cls: 'kbwb-spark-bar' + (i === s.hist7.length - 1 ? ' is-today' : '') });
-          b.style.height = Math.max(8, Math.round(v / max * 100)) + '%';
-          b.setAttr('title', (s.hist7Labels[i] || '') + '：' + v + ' 篇');
-          if (v === max) b.addClass('is-peak');
-        });
-        spark.createDiv({ cls: 'kbwb-spark-val', text: '峰值 ' + max });
-      }
-
-      if (s.topTags.length) {
-        const tags = body.createDiv({ cls: 'kbwb-tags' });
-        tags.createDiv({ cls: 'kbwb-subtitle', text: '标签 Top ' + Math.min(12, s.topTags.length) + '（点击转成搜索）' });
-        s.topTags.slice(0, 12).forEach(([name, n]) => {
-          const t = tags.createSpan({ cls: 'kbwb-tag', text: name + ' · ' + n });
-          t.addEventListener('click', () => {
-            this.searchText = name;
-            this.jumpToSearch = true; // 别还原滚动，要跳到搜索卡
-            this.render();
-          });
-        });
-      }
-
-      if (s.folders.length) {
-        const bars = body.createDiv({ cls: 'kbwb-bars' });
-        bars.createDiv({ cls: 'kbwb-subtitle', text: '各分区笔记数' });
-        const max = s.folders[0].count || 1;
-        for (const f of s.folders.slice(0, 8)) {
-          const r = bars.createDiv({ cls: 'kbwb-bar-row' });
-          r.createSpan({ cls: 'kbwb-bar-name', text: f.name });
-          const track = r.createDiv({ cls: 'kbwb-bar-track' });
-          const fill = track.createDiv({ cls: 'kbwb-bar-fill' });
-          fill.style.width = Math.max(3, Math.round(f.count / max * 100)) + '%';
-          r.createSpan({ cls: 'kbwb-bar-val', text: String(f.count) });
-        }
-      }
-    };
-
-    if (this.plugin.statsCache) paint(this.plugin.statsCache);
-    else this.skeleton(body, 2);
-    paint(await this.plugin.computeStats());
-  }
 
   /* ---------------------------------------------- 第二十轮：到期日历 */
 
@@ -2637,96 +3145,7 @@ class WorkbenchView extends ItemView {
     };
   }
 
-  async buildDueCard(grid) {
-    const c = this.card(grid, 'due', null);
-    const body = c.body;
-    this.skeleton(body, 3);
-    const all = await this.tasksForRender();
-    if (!this.containerEl.isConnected) return;
-    body.empty();
-    const today = todayStr();
-    const g = this.groupByDue(all, today);
-    const dated = g.overdue.length + g.today.length + g.soon.length + g.later.length;
-    if (!dated) {
-      this.empty(body, '没有带 📅 的未完成任务。写成「- [ ] 事项 📅 ' + today + '」就会出现在这里。', 'calendar-clock');
-      return;
-    }
-    // chip 用短文案：'逾期 2 条' 这种长法会钻到卡片顶部居中的抓手底下（audit 的 chrome 行当场抓到 9x8px 重叠）
-    c.setChip(g.overdue.length ? '逾期 ' + g.overdue.length : dated + ' 条');
-    const defs = [
-      ['overdue', '已逾期', 'clock'],
-      ['today', '今天到期', 'calendar-check'],
-      ['soon', '未来 14 天', 'calendar-days'],
-      ['later', '14 天以后', 'calendar'],
-    ];
-    const limit = clampInt(this.plugin.settings.taskLimit, 1, 500, 60);
-    for (const [key, label, icon] of defs) {
-      const list = g[key];
-      if (!list.length) continue;
-      const grp = body.createDiv({ cls: 'kbwb-due-group' + (key === 'overdue' ? ' is-overdue' : '') });
-      const head = grp.createDiv({ cls: 'kbwb-due-head' });
-      setIconOr(head.createSpan({ cls: 'kbwb-due-ico' }), icon, '·');
-      head.createSpan({ cls: 'kbwb-due-label', text: label });
-      head.createSpan({ cls: 'kbwb-due-count', text: String(list.length) });
-      const inner = grp.createDiv({ cls: 'kbwb-due-list' });
-      for (const t of list.slice(0, limit)) this.taskRow(inner, t);
-      if (list.length > limit) {
-        inner.createDiv({ cls: 'kbwb-count', text: '另有 ' + (list.length - limit) + ' 条未显示（设置里可调大上限）' });
-      }
-    }
-    if (g.undated > 0) {
-      body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '另有 ' + g.undated + ' 条未完成任务没写 📅 到期日' });
-    }
-  }
-
   /* ---------------------------------------------- 第二十轮：速记本 */
-
-  async buildScratchCard(grid) {
-    const c = this.card(grid, 'scratch', null);
-    const body = c.body;
-    const p = String(this.plugin.settings.scratchPath || '每日笔记/速记.md');
-
-    const form = body.createDiv({ cls: 'kbwb-scratch-form' });
-    const input = form.createEl('input', {
-      cls: 'kbwb-input kbwb-scratch-input', type: 'text',
-      attr: { placeholder: '记一句，回车就存到 ' + p },
-    });
-    input.value = '';
-    const btn = form.createEl('button', { cls: 'kbwb-btn kbwb-scratch-go', text: '追加' });
-    const submit = async () => {
-      const text = String(input.value || '').trim();
-      if (!text) return;
-      btn.disabled = true;                       // 防连点写两遍
-      const done = await this.plugin.appendScratch(text);
-      btn.disabled = false;
-      if (!done) return;
-      input.value = '';
-      await this.refreshCard('scratch');         // 只重建这张卡，别整版重绘（滚动会跳）
-    };
-    btn.addEventListener('click', submit);
-    input.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') submit(); });
-
-    const listEl = body.createDiv({ cls: 'kbwb-scratch-list' });
-    this.skeleton(listEl, 2);
-    const lines = await this.plugin.readScratchLines();
-    if (!this.containerEl.isConnected) return;
-    listEl.empty();
-    if (!lines.length) {
-      this.empty(listEl, '速记本还是空的 —— 或者还没有这个文件。写一句回车就会自动创建：' + p, 'pencil');
-      return;
-    }
-    const show = clampInt(this.plugin.settings.scratchLimit, 1, 200, 12);
-    c.setChip(lines.length > show ? show + ' / ' + lines.length + ' 条' : lines.length + ' 条');
-    for (const ln of lines.slice(0, show)) {
-      const row = listEl.createDiv({ cls: 'kbwb-scratch-line' });
-      row.createSpan({ cls: 'kbwb-scratch-time', text: ln.stamp });
-      row.createSpan({ cls: 'kbwb-scratch-text', text: ln.text });
-      row.setAttr('title', ln.raw);
-    }
-    if (lines.length > show) {
-      listEl.createDiv({ cls: 'kbwb-count', text: '更早 ' + (lines.length - show) + ' 条在文件里（点标题栏 ⋯ 可把卡放大）' });
-    }
-  }
 
   /* ---------------------------------------------- 第二十/二十一轮：标签总览（含框选多选） */
 
@@ -2766,109 +3185,6 @@ class WorkbenchView extends ItemView {
   startTagMarquee(ev, c, listEl) { return this._tagMarquee.startTagMarquee(ev, c, listEl); }
   moveTagMarquee(ev) { return this._tagMarquee.moveTagMarquee(ev); }
   endTagMarquee() { return this._tagMarquee.endTagMarquee(); }
-
-  async buildTagsCard(grid) {
-    const c = this.card(grid, 'tags', null);
-    const body = c.body;
-    this.skeleton(body, 3);
-    const s = await this.plugin.computeStats();
-    if (!this.containerEl.isConnected) return;
-    body.empty();
-    const all = (s && s.topTags) || [];   // 全量排序标签（统计卡自己只切前 12，这里不切）
-    if (!this.tagSel) this.tagSel = [];
-    // 标签被删了就从选择里丢掉，别留悬空（与收藏/置顶同一套做法）
-    const alive = {};
-    for (const x of all) alive[x[0]] = true;
-    this.tagSel = this.tagSel.filter((n) => alive[n]);
-    if (!all.length) {
-      this.empty(body, '库里还没有标签。在笔记里写 #标签 就会被收到这里。', 'tags');
-      return;
-    }
-    c.setChip(this.tagSel.length ? '已选 ' + this.tagSel.length : all.length + ' 个');
-
-    const box = body.createDiv({ cls: 'kbwb-tagfilter' });
-    setIconOr(box.createSpan({ cls: 'kbwb-tagfilter-ico' }), 'search', '·');
-    const input = box.createEl('input', { cls: 'kbwb-input kbwb-tagfilter-input', type: 'text', attr: { placeholder: '过滤标签…' } });
-    input.value = this.tagQuery || '';
-
-    const listEl = body.createDiv({ cls: 'kbwb-taglist' });
-    const selBar = body.createDiv({ cls: 'kbwb-tagselbar' });
-    const resEl = body.createDiv({ cls: 'kbwb-tagres' });
-    const max = all[0][1] || 1;
-
-    /** 选中标签的笔记列表（都含 / 任一） */
-    const paintNotes = () => {
-      resEl.empty();
-      if (!this.tagSel.length || !this.tagMode) return;
-      const files = this.pickTagNotes(s.tagFiles, this.tagSel, this.tagMode);
-      resEl.createDiv({
-        cls: 'kbwb-subtitle',
-        text: (this.tagMode === 'all' ? '同时带这 ' : '带其中任一个的 ') + this.tagSel.length + ' 个标签 · ' + files.length + ' 篇',
-      });
-      if (!files.length) { this.empty(resEl, '没有同时满足的笔记。', 'tags'); return; }
-      const cap = 40;
-      files.slice(0, cap).forEach((f) => this.fileRow(resEl, f, null, 'kbwb-item'));
-      if (files.length > cap) resEl.createDiv({ cls: 'kbwb-count', text: '另有 ' + (files.length - cap) + ' 篇未显示' });
-    };
-
-    const paintBar = () => {
-      selBar.empty();
-      // chip 跟着选择走（原来只在建卡时设一次，选完标签 chip 还停在「N 个」）
-      c.setChip(this.tagSel.length ? '已选 ' + this.tagSel.length : all.length + ' 个');
-      if (!this.tagSel.length) { selBar.hide(); return; }
-      selBar.show();
-      selBar.createSpan({
-        cls: 'kbwb-tagsel-count',
-        text: '已选 ' + this.tagSel.length + '：' + this.tagSel.slice(0, 4).join('、') + (this.tagSel.length > 4 ? '…' : ''),
-      });
-      const mk = (label, fn) => {
-        const b = selBar.createEl('button', { cls: 'kbwb-btn kbwb-tagsel-btn' + (label === '清空' ? ' is-ghost' : ''), text: label });
-        b.addEventListener('click', fn);
-        return b;
-      };
-      mk('都含', () => { this.tagMode = 'all'; paintNotes(); });
-      mk('任一', () => { this.tagMode = 'any'; paintNotes(); });
-      mk('清空', () => { this.tagSel = []; this.tagMode = null; paint(); });
-    };
-
-    const paint = () => {
-      const q = String(this.tagQuery || '').trim().toLowerCase();
-      listEl.empty();
-      const list = q ? all.filter((x) => String(x[0]).toLowerCase().indexOf(q) >= 0) : all;
-      if (!list.length) { this.empty(listEl, '没有匹配的标签：' + q, 'tags'); paintBar(); return; }
-      for (const [name, n] of list) {
-        const sel = this.tagSel.indexOf(name) >= 0;
-        const row = listEl.createDiv({ cls: 'kbwb-tagrow' + (sel ? ' is-sel' : '') });
-        row.dataset.tag = name;
-        row.createSpan({ cls: 'kbwb-tagrow-name', text: name });
-        const track = row.createDiv({ cls: 'kbwb-tagrow-track' });
-        const fill = track.createDiv({ cls: 'kbwb-tagrow-fill' });
-        fill.style.width = Math.max(3, Math.round(n / max * 100)) + '%';
-        row.createSpan({ cls: 'kbwb-tagrow-count', text: String(n) });
-        row.setAttr('title', (sel ? '再点一下取消选择' : '点一下转搜索；Ctrl/⌘ 点或按住拖 = 多选') + ' #' + name);
-        row.addEventListener('click', (ev) => {
-          if (Date.now() - (this._mqEndedAt || 0) < 250) return;   // 框选刚结束的那一下 click
-          const additive = !!(ev && (ev.ctrlKey || ev.metaKey || ev.shiftKey));
-          if (additive || this.tagSel.length) {
-            const j = this.tagSel.indexOf(name);
-            if (j >= 0) this.tagSel.splice(j, 1); else this.tagSel.push(name);
-            paint();
-            return;
-          }
-          this.searchText = name;
-          this.jumpToSearch = true;   // 与统计卡标签云同一条路径（顶栏遮挡已由 scroll-margin-top 解决）
-          this.render();
-        });
-      }
-      listEl.createDiv({ cls: 'kbwb-count kbwb-hint', text: '共 ' + list.length + ' 个 · 点一下转搜索 · Ctrl/⌘ 点或按住拖 = 框选多选' });
-      paintBar();
-      paintNotes();
-    };
-
-    input.addEventListener('input', () => { this.tagQuery = input.value || ''; paint(); });
-    listEl.addEventListener('pointerdown', (ev) => this.startTagMarquee(ev, c, listEl));
-    paint();
-  }
 
   /* ---------------------------------------------- 第二十轮：月历 */
 
@@ -2943,149 +3259,6 @@ class WorkbenchView extends ItemView {
     return { input, submit };
   }
 
-  async buildCalendarCard(grid) {
-    const c = this.card(grid, 'calendar', null);
-    const body = c.body;
-    if (!this.plugin.coreConfig) await this.plugin.loadConfigs();
-    const cfg = this.plugin.coreConfig || {};
-    const now = new Date();
-    if (!this.calCursor) this.calCursor = { y: now.getFullYear(), m: now.getMonth() };
-    const cur = this.calCursor;
-    const todayYmd = todayStr();
-    // 选中日：月历点某一天 = 看那天的待办（第三十二轮换了交互）。没点过就是今天。
-    // 故意放在 view 上而不是 data.json：这是浏览状态，不该因为换设备而"记住"。
-    if (!this.calSelected) this.calSelected = todayYmd;
-
-    c.setChip(cur.y + '·' + (cur.m + 1));
-    const nav = c.actions.createDiv({ cls: 'kbwb-cal-nav' });
-    const mkNav = (label, step, title) => {
-      const b = nav.createEl('button', { cls: 'kbwb-cal-navbtn', text: label, attr: { title: title } });
-      // 翻月只改 this.calCursor，而 calCursor 全文件只有这张卡读（2878-2879）⇒ 只重建这一张卡。
-      // 这里原来写的是 this.render()：整版重绘 14 张卡（JS 约 6-7ms，且所有节点换新），
-      // 用户真机反馈「在月份间切换的时候还是会有重载的问题，还是会跳」就是它 —— 别的卡被换掉，
-      // 各自滚动位置靠还原表兜，新内容高度一旦不同就被夹，看着就是「跳一下」。
-      // （统计卡标签云 / 标签总览那两处仍走整版 render()：它们要消费 jumpToSearch，是故意的。）
-      b.addEventListener('click', () => { step(); this.refreshCard('calendar'); });
-    };
-    mkNav('‹', () => { cur.m -= 1; if (cur.m < 0) { cur.m = 11; cur.y -= 1; } }, '上一月');
-    mkNav('本月', () => { cur.y = now.getFullYear(); cur.m = now.getMonth(); }, '回到本月');
-    mkNav('›', () => { cur.m += 1; if (cur.m > 11) { cur.m = 0; cur.y += 1; } }, '下一月');
-
-    // 一次渲染共用一份待办扫描（todosForRender 里缓存）：红点与当日清单要的是同一批数据
-    const todos = await this.plugin.todosForRender();
-    if (!this.containerEl.isConnected) return;
-    const openDaily = todos.openDaily || {};
-
-    // 选中日先算出来：格子的 is-sel 与底下那块清单要用同一个日期。
-    // 跨月翻日历时按"这个月的第几天"跟着走，并夹到该月的天数内（2 月没有 30 号）。
-    const selDay = clampInt(Number(String(this.calSelected).slice(8, 10)), 1,
-      new Date(cur.y, cur.m + 1, 0).getDate(), now.getDate());
-    const selDate = new Date(cur.y, cur.m, selDay);
-    const selYmd = ymd(selDate);
-
-    const head = body.createDiv({ cls: 'kbwb-cal-head' });
-    for (const w of ['一', '二', '三', '四', '五', '六', '日']) head.createSpan({ cls: 'kbwb-cal-wd', text: w });
-
-    const gridEl = body.createDiv({ cls: 'kbwb-cal-grid' });
-    for (const d of this.monthCells(cur.y, cur.m)) {
-      const cell = gridEl.createDiv({ cls: 'kbwb-cal-cell' + (d ? '' : ' is-blank') });
-      if (!d) { cell.createSpan({ cls: 'kbwb-cal-num', text: '' }); continue; }
-      const date = new Date(cur.y, cur.m, d);
-      const ymds = ymd(date);
-      cell.createSpan({ cls: 'kbwb-cal-num', text: String(d) });
-      const notes = this.plugin.dailyNotesFor(date);
-      const exists = notes.length > 0;
-      const todoCount = todos.openCountDaily[ymds] || 0;   // 计数在 todosForRender 里一次算好（原来每格扫一遍组 + filter 一遍 items）
-      if (ymds === todayYmd) cell.addClass('is-today');
-      if (exists) cell.addClass('is-has');
-      // 两个标记各占各的元素：● = 有日记（强调色），红点 = 有未完成待办
-      cell.createSpan({ cls: 'kbwb-cal-mark', text: exists ? '●' : '' });
-      if (openDaily[ymds]) {
-        cell.addClass('is-todo');
-        cell.createSpan({ cls: 'kbwb-cal-dot', text: '' });
-      }
-      if (d === selDay && ymds === selYmd) cell.addClass('is-sel');
-      const bits = [];
-      if (exists) bits.push('日记 ' + notes.length + ' 篇');
-      if (todoCount) bits.push('待办 ' + todoCount + ' 条');
-      cell.setAttr('title', ymds + '：点一下看当日待办' + (bits.length ? '（' + bits.join('｜') + '）' : '（还没有东西）'));
-      cell.addEventListener('click', () => {
-        this.calSelected = ymds;
-        // 待办卡的「每日」用的就是 calSelected ⇒ 只刷月历的话，待办卡会停在原来那天
-        //（等下一次整版重绘才跟上 = 看着像点了没反应）。两张一起刷，不碰库。
-        this.refreshTodoLinked();
-      });
-    }
-
-    /* 当日待办：点日期看到的就是这一块（不再弹新建笔记的框） */
-    const dayWrap = body.createDiv({ cls: 'kbwb-cal-day' });
-    dayWrap.dataset.date = selYmd;
-    const dayHead = dayWrap.createDiv({ cls: 'kbwb-cal-day-head' });
-    dayHead.createSpan({ cls: 'kbwb-cal-day-date', text: selYmd + ' ' + WEEKDAY_CN[selDate.getDay()] });
-    const dayTodos = todoSectionFor(todos.daily, selYmd);
-    const dayOpen = dayTodos ? dayTodos.items.filter((x) => !x.done).length : 0;
-    dayHead.createSpan({ cls: 'kbwb-cal-day-count', text: dayOpen ? '待办 ' + dayOpen : '无待办' });
-    const refreshCal = async () => { await this.refreshTodoLinked(); };
-    this.todoForm(dayWrap, 'daily', selYmd, '加一条到 ' + selYmd.slice(5) + '…', refreshCal);
-    const dayList = dayWrap.createDiv({ cls: 'kbwb-cal-day-list' });
-    if (!dayTodos || !dayTodos.items.length) {
-      dayList.createDiv({ cls: 'kbwb-count kbwb-hint', text: '这天还没有待办。' });
-    } else {
-      // 当日区只摊开前几条（窄卡高度有限，全清单在「待办」卡与文件里看）
-      const cap = Math.min(clampInt(this.plugin.settings.todoLimit, 1, 200, 20), 4);
-      for (const it of dayTodos.items.slice(0, cap)) this.todoRow(dayList, 'daily', it, refreshCal);
-      if (dayTodos.items.length > cap) {
-        dayList.createDiv({ cls: 'kbwb-count', text: '另有 ' + (dayTodos.items.length - cap) + ' 条（「待办」卡里看全）' });
-      }
-    }
-
-    const hint = body.createDiv({ cls: 'kbwb-count kbwb-hint' });
-    hint.createSpan({ text: '● = 有日记｜红点 = 有未完成待办｜日记位置：' + (cfg.dailyFolder || '（库根）') + ' · ' + (cfg.dailyFormat || 'YYYY-MM-DD') });
-
-    /* 新建笔记挪到这里了：卡片底部的按钮，走的还是原来那条 createDailyOn / DayNotesModal 链。
-       只把这一行钉在卡体下缘：窄卡里格子 + 当日清单很容易超出可视高度，不钉住的话
-       这个按钮要靠滚动才看得见（实测 dh 34 时它在折叠区外 258px）。
-       图例不放进来 —— sticky 那块每多一行，当日面板就被多盖住一行（audit 的 calBottom 会报）。 */
-    const bottom = body.createDiv({ cls: 'kbwb-cal-bottom' });
-    const foot = bottom.createDiv({ cls: 'kbwb-cal-foot' });
-    const newBtn = foot.createEl('button', {
-      cls: 'kbwb-btn kbwb-cal-new', text: '＋ 新建笔记',
-      attr: { title: '为选中的这天建笔记（已有就列出来，可再建一篇）' },
-    });
-    newBtn.addEventListener('click', async () => {
-      newBtn.disabled = true;
-      try { await this.plugin.openOrCreateDailyOn(selDate); }
-      finally { if (newBtn.isConnected) newBtn.disabled = false; }
-      if (this.containerEl.isConnected) await this.refreshCard('calendar');
-    });
-    // 用户 11-10：底部不要再写「笔记 N 篇」，直接把文件名摆出来，点一下就打开。
-    // （原来那个按钮还有个隐藏毛病：写着 N 篇却只打开 notesToday[0]。）
-    // 超过 3 篇才退回列表弹框 —— 那一行摆不下，也不该把 sticky 那块越撑越高（calBottom 会报）。
-    const notesToday = this.plugin.dailyNotesFor(selDate);
-    if (notesToday.length) {
-      const names = bottom.createDiv({ cls: 'kbwb-cal-notes' });
-      const capN = 3;
-      for (const f of notesToday.slice(0, capN)) {
-        const label = String(f.basename || (f.name || '').replace(/\.md$/i, '') || f.path);
-        const chip = names.createEl('button', {
-          cls: 'kbwb-cal-note', text: label,
-          attr: { title: '打开 ' + f.path },
-        });
-        chip.addEventListener('click', () => this.plugin.openFile(f));
-      }
-      if (notesToday.length > capN) {
-        const more = names.createEl('button', {
-          cls: 'kbwb-cal-note is-more', text: '另有 ' + (notesToday.length - capN) + ' 篇',
-          attr: { title: '这天一共 ' + notesToday.length + ' 篇，点开列表挑' },
-        });
-        more.addEventListener('click', () => new DayNotesModal(this.app, selYmd, notesToday, (res) => {
-          if (res && res.open) this.plugin.openFile(res.open);
-          else if (res && res.create) this.plugin.createDailyOn(selDate);
-        }).open());
-      }
-    }
-  }
-
   /* ---------------------------------------------- 第三十二轮：待办（每日 / 每周） */
 
   /**
@@ -3093,159 +3266,7 @@ class WorkbenchView extends ItemView {
    * 数据源是插件自己维护的两篇 markdown（待办/每日待办.md、待办/每周待办.md），
    * 不是全库带 📅 的任务 —— 那条路已经被「到期日历」占了，两处都显示等于重复一张卡。
    */
-  async buildTodosCard(grid) {
-    const c = this.card(grid, 'todos', null);
-    const body = c.body;
-    const todos = await this.plugin.todosForRender();
-    if (!this.containerEl.isConnected) return;
-
-    let mode = this.todosMode || 'daily';
-    const tabs = c.actions.createDiv({ cls: 'kbwb-tabs' });
-    const paint = (id) => {
-      mode = id;
-      this.todosMode = id;
-      tabs.findAll('.kbwb-tab').forEach((x) => x.toggleClass('is-active', x.dataset.m === id));
-      body.empty();
-      const isDaily = id === 'daily';
-      const now = new Date();
-      // 周键走 todosWeekKey（点「‹ 上一周」改的就是它）：
-      // 之前这里用 isoWeekKey(now)，翻了周界面还在本周 —— 状态改了个寂寞。
-      if (!this.todosWeekKey) this.todosWeekKey = isoWeekKey(now);
-      const key = isDaily ? (this.calSelected || todayStr()) : this.todosWeekKey;
-      const which = isDaily ? 'daily' : 'weekly';
-      const sections = isDaily ? todos.daily : todos.weekly;
-      const sec = todoSectionFor(sections, key);
-      const items = sec ? sec.items : [];
-      const open = items.filter((x) => !x.done).length;
-      c.setChip(open ? '待办 ' + open : (items.length ? '已清空' : ''));
-
-      const head = body.createDiv({ cls: 'kbwb-todo-head' });
-      head.createSpan({
-        cls: 'kbwb-todo-when',
-        text: isDaily ? key + ' ' + WEEKDAY_CN[ymdToDate(key).getDay()]
-          : key + '｜' + weekSpanText(key),
-      });
-      if (isDaily && key !== todayStr()) {
-        const back = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-today', text: '回今天' });
-        back.addEventListener('click', () => { this.calSelected = todayStr(); this.refreshCard('todos'); this.refreshCard('calendar'); });
-      }
-      if (!isDaily) {
-        const prev = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-w', text: '‹ 上一周', attr: { title: '看上一周（周一起算）' } });
-        prev.addEventListener('click', () => { this.todosWeekKey = shiftWeekKey(key, -1); this.refreshCard('todos'); });
-        if (key !== isoWeekKey(now)) {
-          const backW = head.createEl('button', { cls: 'kbwb-btn kbwb-todo-today', text: '回本周' });
-          backW.addEventListener('click', () => { this.todosWeekKey = isoWeekKey(new Date()); this.refreshCard('todos'); });
-        }
-      }
-      const openFile = head.createEl('button', {
-        cls: 'kbwb-btn kbwb-todo-open', text: '打开文件',
-        attr: { title: '在编辑器里打开 ' + this.plugin.todoFilePath(which) + '（分组标题就是 ' + (isDaily ? '日期' : 'ISO 周键') + '，可以直接手改）' },
-      });
-      openFile.addEventListener('click', () => this.plugin.openTodoFile(which));
-
-      const listEl = body.createDiv({ cls: 'kbwb-todo-list' });
-      const after = async () => {
-        this.plugin._todosShared = null;
-        await this.refreshTodoLinked();           // 红点与 chip 跟着这条待办的增/勾/删走
-      };
-      this.todoForm(listEl, which, key,
-        isDaily ? '加一条到 ' + key.slice(5) + '…' : '加一条到 ' + key + '…', after);
-      if (!items.length) {
-        this.empty(listEl, isDaily
-          ? '这天还没有待办。写一条，回车就存进「' + this.plugin.todoFilePath('daily') + '」。'
-          : '本周还没有待办。周一起算，存进「' + this.plugin.todoFilePath('weekly') + '」。', 'list-checks');
-        body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '两篇清单直接在 Obsidian 里也能改｜' + this.plugin.todoFilePath('daily') + ' · ' + this.plugin.todoFilePath('weekly') });
-        return;
-      }
-      const cap = clampInt(this.plugin.settings.todoLimit, 1, 200, 20);
-      for (const it of items.slice(0, cap)) this.todoRow(listEl, which, it, after);
-      if (items.length > cap) {
-        listEl.createDiv({ cls: 'kbwb-count', text: '另有 ' + (items.length - cap) + ' 条在文件里' });
-      }
-      const done = items.length - open;
-      body.createDiv({ cls: 'kbwb-count kbwb-hint', text: '共 ' + items.length + ' 条｜已勾 ' + done + '｜文件：' + this.plugin.todoFilePath(which) });
-    };
-
-    for (const [id, label] of [['daily', '每日'], ['weekly', '每周']]) {
-      const b = tabs.createEl('button', { cls: 'kbwb-tab', text: label });
-      b.dataset.m = id;
-      b.addEventListener('click', () => paint(id));
-    }
-    if (!this.todosWeekKey) this.todosWeekKey = isoWeekKey(new Date());
-    paint(mode);
-  }
-
   /* ---------------------------------------------- 第二十轮：写作量 */
-
-  async buildWritingCard(grid) {
-    const c = this.card(grid, 'writing', null);
-    const body = c.body;
-    this.skeleton(body, 2);
-    const s = await this.plugin.computeStats();
-    if (!this.containerEl.isConnected) return;
-    body.empty();
-    const today = todayStr();
-    const log = this.plugin.writingLog || {};
-    const words = s && s.words;
-    if (!Number.isFinite(words)) {
-      this.empty(body, '写作量要算字数。设置 → 知识库工作台 → 打开「统计字数」即可。', 'trending-up');
-      return;
-    }
-    // 今天用当前值（快照可能还是早上的），历史用快照；两天的差才是"那天写了多少"
-    const valOf = (k) => (k === today ? words : log[k]);
-
-    const big = body.createDiv({ cls: 'kbwb-write-big' });
-    big.createSpan({ cls: 'kbwb-write-num', text: String(words) });
-    big.createSpan({ cls: 'kbwb-write-unit', text: '字（全库累计' + (s.wordsCapped ? '，按前 ' + s.wordsScanned + ' 篇估' : '') + '）' });
-
-    const keys = Object.keys(log).filter((k) => YMD_KEY.test(k)).sort();
-    const yest = shiftDayStr(today, -1);
-    const prevVal = valOf(yest);
-    const dRow = body.createDiv({ cls: 'kbwb-write-delta' });
-    if (!Number.isFinite(prevVal)) {
-      dRow.createSpan({ text: '还没有昨天的基线 —— 快照每天存一次，明天起这里就是「今天写了多少」' });
-    } else {
-      const dd = words - prevVal;
-      dRow.createSpan({ cls: 'kbwb-write-delta-num' + (dd < 0 ? ' is-neg' : ''), text: (dd > 0 ? '+' : '') + dd });
-      dRow.createSpan({ text: '字 · 昨天净增（相对 ' + yest + ' 的快照）' });
-    }
-
-    const days = [];
-    for (let i = 6; i >= 0; i--) {
-      const k = shiftDayStr(today, -i);
-      const a = valOf(k);
-      const b = valOf(shiftDayStr(k, -1));
-      const known = Number.isFinite(a) && Number.isFinite(b);
-      days.push({ k, label: String(Number(k.slice(5, 7))) + '/' + String(Number(k.slice(8, 10))), value: known ? a - b : null });
-    }
-    const known = days.filter((x) => x.value !== null);
-    if (!known.length) {
-      this.empty(body, '要攒两天基线才有柱子。快照最多留 ' + clampInt(this.plugin.settings.writingKeep, 7, 730, 120) + ' 天（当前 ' + keys.length + ' 天）。', 'trending-up');
-      c.setChip(keys.length + ' 天基线');
-      return;
-    }
-    const bars = body.createDiv({ cls: 'kbwb-write-bars' });
-    bars.createDiv({ cls: 'kbwb-subtitle', text: '近 7 天每天净增' });
-    const max = Math.max.apply(null, known.map((x) => Math.abs(x.value)).concat([1]));
-    for (const d of days) {
-      const r = bars.createDiv({ cls: 'kbwb-write-bar-row' });
-      r.createSpan({ cls: 'kbwb-write-bar-label', text: d.label });
-      if (d.value === null) {
-        // 「无基线」是文字，绝不能塞进轨道里：.kbwb-write-bar-track 只有 6px 且 overflow:hidden，
-        // 9.5px 字体的行盒实测 12px ⇒ 上下各切掉 ~3px（真浏览器量到「被切 7px」），
-        // 用户截图里那排残缺的字就是这个。轨道只属于真有柱子的那些天。
-        r.createSpan({ cls: 'kbwb-write-bar-none', text: '无基线' });
-      } else {
-        const track = r.createDiv({ cls: 'kbwb-write-bar-track' });
-        const fill = track.createDiv({ cls: 'kbwb-write-bar-fill' + (d.value < 0 ? ' is-neg' : '') });
-        fill.style.width = Math.max(3, Math.round(Math.abs(d.value) / max * 100)) + '%';
-        fill.setAttr('title', d.k + '：' + d.value + ' 字');
-      }
-      r.createSpan({ cls: 'kbwb-write-bar-val', text: d.value === null ? '—' : (d.value > 0 ? '+' + d.value : String(d.value)) });
-    }
-    const week = known.reduce((n, x) => n + x.value, 0);
-    c.setChip('近 7 天 ' + (week > 0 ? '+' : '') + week + ' 字');
-  }
 
   /* ---------------------------------------------- 通用：笔记行 */
 
@@ -3371,9 +3392,9 @@ class WorkbenchView extends ItemView {
     try {
       if (slot.collapsed) this.buildCollapsedCard(stage, slot);
       else {
-        const fn = BUILDERS[modId];
-        if (!fn || typeof this[fn] !== 'function') return false;
-        await this[fn](stage);
+        const unit = cardUnit(this, modId);
+        if (!unit) return false;
+        await unit.build(stage);
       }
     } catch (err) {
       console.error('[kb-workbench] 单卡重建失败', modId, err);
