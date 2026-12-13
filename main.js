@@ -1069,6 +1069,113 @@ class PaneMinController {
   }
 }
 
+/* ---------- 标签框选（TagMarqueeController） ----------
+   重构 Phase 1b 从 WorkbenchView 抽出：框选拖拽的状态机（_mq / _mqMove / _mqUp / _mqScroll）
+   与起手/移动/收尾归本类；marqueeHits / pickTagNotes 是无状态纯查询，留在 view。
+   共享态 tagSel / _mqEndedAt 仍归 view（buildTagsCard 与测试都直接读写），本类经 this.view 访问；
+   收尾刷卡片走 this.view.refreshCard('tags')。view 上留 start/move/end 三个薄委托。 */
+class TagMarqueeController {
+  constructor(view) {
+    this.view = view;
+  }
+
+  /** 框选起手：在标签列表上按住拖。绑在 document 上（与卡片手势同一套路），
+      移动逻辑抽成 moveTagMarquee / endTagMarquee，测试可以直接调，不必伪造 document 事件。 */
+  startTagMarquee(ev, c, listEl) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    const t = ev.target;
+    if (t && typeof t.closest === 'function' && t.closest('input, button, .kbwb-tagrow-name')) return;
+    const body = c.body;
+    let rect0 = { top: 0, left: 0 };
+    try { rect0 = listEl.getBoundingClientRect(); } catch (e) { rect0 = { top: 0, left: 0 }; }
+    const m = {
+      listEl, body, x0: ev.clientX, y0: ev.clientY,
+      top0: rect0.top, left0: rect0.left, raf: 0, moved: false, rect: null,
+      additive: !!(ev.ctrlKey || ev.metaKey || ev.shiftKey),
+    };
+    m.box = listEl.createDiv({ cls: 'kbwb-marquee' });
+    m.box.style.display = 'none';
+    listEl.addClass('is-marquee');
+    this._mq = m;
+    if (typeof listEl.setPointerCapture === 'function' && ev.pointerId !== undefined) {
+      try { listEl.setPointerCapture(ev.pointerId); } catch (e) { /* 忽略 */ }
+    }
+    this._mqMove = (e2) => this.moveTagMarquee(e2);
+    this._mqUp = () => this.endTagMarquee();
+    // 滚动时只刷新"列表在视口里的起点"，不逐帧读 rect（滚轮比 pointermove 稀得多）
+    this._mqScroll = () => {
+      if (!this._mq) return;
+      try { const r = this._mq.listEl.getBoundingClientRect(); this._mq.top0 = r.top; this._mq.left0 = r.left; } catch (e) { /* 忽略 */ }
+    };
+    document.addEventListener('pointermove', this._mqMove);
+    document.addEventListener('pointerup', this._mqUp);
+    document.addEventListener('pointercancel', this._mqUp);
+    if (typeof body.addEventListener === 'function') body.addEventListener('scroll', this._mqScroll);
+  }
+
+  /** 内容坐标：列表内某点对应的 y = 视口 y − 列表视口顶 + 列表滚动量 */
+  mqPoint(ev, m) {
+    return { x: ev.clientX - m.left0, y: ev.clientY - m.top0 + (m.body.scrollTop || 0) };
+  }
+
+  moveTagMarquee(ev) {
+    const m = this._mq;
+    if (!m) return;
+    const dx = ev.clientX - m.x0, dy = ev.clientY - m.y0;
+    if (!m.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;   // 4px 以内算"点一下"，不进入框选
+    m.moved = true;
+    if (m.raf) return;                     // 一帧最多写一次样式
+    m.raf = requestAnimationFrame(() => {
+      m.raf = 0;
+      if (!this._mq) return;
+      const a = this.mqPoint({ clientX: m.x0, clientY: m.y0 }, m);
+      const b = this.mqPoint(ev, m);
+      const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x);
+      const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
+      m.rect = { left, right, top, bottom };
+      m.box.style.display = '';
+      m.box.style.left = left + 'px';
+      m.box.style.top = top + 'px';
+      m.box.style.width = (right - left) + 'px';
+      m.box.style.height = (bottom - top) + 'px';
+    });
+  }
+
+  endTagMarquee() {
+    const m = this._mq;
+    if (!m) return;
+    document.removeEventListener('pointermove', this._mqMove);
+    document.removeEventListener('pointerup', this._mqUp);
+    document.removeEventListener('pointercancel', this._mqUp);
+    if (typeof m.body.removeEventListener === 'function') m.body.removeEventListener('scroll', this._mqScroll);
+    m.listEl.removeClass('is-marquee');
+    if (m.box && m.box.parentNode && typeof m.box.parentNode.removeChild === 'function') m.box.parentNode.removeChild(m.box);
+    this._mq = null;
+    if (!m.moved || !m.rect) return;
+    this.view._mqEndedAt = Date.now();          // 紧随其后的那一下 click 是框选的副产物，不当点选
+    const st = m.body.scrollTop || 0;
+    const rows = [];
+    for (const r of (m.listEl.findAll ? m.listEl.findAll('.kbwb-tagrow') : [])) {
+      let rr = null;
+      try { rr = r.getBoundingClientRect(); } catch (e) { rr = null; }
+      if (!rr) continue;
+      rows.push({
+        name: (r.dataset && r.dataset.tag) || '',
+        top: rr.top - m.top0 + st, bottom: rr.bottom - m.top0 + st,
+        left: rr.left - m.left0, right: rr.right - m.left0,
+      });
+    }
+    const hits = this.view.marqueeHits(rows, m.rect);
+    if (m.additive) {
+      if (!this.view.tagSel) this.view.tagSel = [];
+      for (const n of hits) if (this.view.tagSel.indexOf(n) < 0) this.view.tagSel.push(n);
+    } else {
+      this.view.tagSel = hits;
+    }
+    this.view.refreshCard('tags');
+  }
+}
+
 class WorkbenchView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -1080,6 +1187,7 @@ class WorkbenchView extends ItemView {
     this.rendering = false;
     this.pendingRender = false;
     this._paneMin = new PaneMinController(this);
+    this._tagMarquee = new TagMarqueeController(this);
   }
 
   getViewType() { return VIEW_TYPE; }
@@ -2629,101 +2737,13 @@ class WorkbenchView extends ItemView {
     return out.slice().sort((a, b) => ((b.stat && b.stat.mtime) || 0) - ((a.stat && a.stat.mtime) || 0));
   }
 
-  /** 框选起手：在标签列表上按住拖。绑在 document 上（与卡片手势同一套路），
-      移动逻辑抽成 moveTagMarquee / endTagMarquee，测试可以直接调，不必伪造 document 事件。 */
-  startTagMarquee(ev, c, listEl) {
-    if (ev.button !== undefined && ev.button !== 0) return;
-    const t = ev.target;
-    if (t && typeof t.closest === 'function' && t.closest('input, button, .kbwb-tagrow-name')) return;
-    const body = c.body;
-    let rect0 = { top: 0, left: 0 };
-    try { rect0 = listEl.getBoundingClientRect(); } catch (e) { rect0 = { top: 0, left: 0 }; }
-    const m = {
-      listEl, body, x0: ev.clientX, y0: ev.clientY,
-      top0: rect0.top, left0: rect0.left, raf: 0, moved: false, rect: null,
-      additive: !!(ev.ctrlKey || ev.metaKey || ev.shiftKey),
-    };
-    m.box = listEl.createDiv({ cls: 'kbwb-marquee' });
-    m.box.style.display = 'none';
-    listEl.addClass('is-marquee');
-    this._mq = m;
-    if (typeof listEl.setPointerCapture === 'function' && ev.pointerId !== undefined) {
-      try { listEl.setPointerCapture(ev.pointerId); } catch (e) { /* 忽略 */ }
-    }
-    this._mqMove = (e2) => this.moveTagMarquee(e2);
-    this._mqUp = () => this.endTagMarquee();
-    // 滚动时只刷新"列表在视口里的起点"，不逐帧读 rect（滚轮比 pointermove 稀得多）
-    this._mqScroll = () => {
-      if (!this._mq) return;
-      try { const r = this._mq.listEl.getBoundingClientRect(); this._mq.top0 = r.top; this._mq.left0 = r.left; } catch (e) { /* 忽略 */ }
-    };
-    document.addEventListener('pointermove', this._mqMove);
-    document.addEventListener('pointerup', this._mqUp);
-    document.addEventListener('pointercancel', this._mqUp);
-    if (typeof body.addEventListener === 'function') body.addEventListener('scroll', this._mqScroll);
-  }
-
-  /** 内容坐标：列表内某点对应的 y = 视口 y − 列表视口顶 + 列表滚动量 */
-  mqPoint(ev, m) {
-    return { x: ev.clientX - m.left0, y: ev.clientY - m.top0 + (m.body.scrollTop || 0) };
-  }
-
-  moveTagMarquee(ev) {
-    const m = this._mq;
-    if (!m) return;
-    const dx = ev.clientX - m.x0, dy = ev.clientY - m.y0;
-    if (!m.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;   // 4px 以内算"点一下"，不进入框选
-    m.moved = true;
-    if (m.raf) return;                     // 一帧最多写一次样式
-    m.raf = requestAnimationFrame(() => {
-      m.raf = 0;
-      if (!this._mq) return;
-      const a = this.mqPoint({ clientX: m.x0, clientY: m.y0 }, m);
-      const b = this.mqPoint(ev, m);
-      const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x);
-      const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
-      m.rect = { left, right, top, bottom };
-      m.box.style.display = '';
-      m.box.style.left = left + 'px';
-      m.box.style.top = top + 'px';
-      m.box.style.width = (right - left) + 'px';
-      m.box.style.height = (bottom - top) + 'px';
-    });
-  }
-
-  endTagMarquee() {
-    const m = this._mq;
-    if (!m) return;
-    document.removeEventListener('pointermove', this._mqMove);
-    document.removeEventListener('pointerup', this._mqUp);
-    document.removeEventListener('pointercancel', this._mqUp);
-    if (typeof m.body.removeEventListener === 'function') m.body.removeEventListener('scroll', this._mqScroll);
-    m.listEl.removeClass('is-marquee');
-    if (m.box && m.box.parentNode && typeof m.box.parentNode.removeChild === 'function') m.box.parentNode.removeChild(m.box);
-    this._mq = null;
-    if (!m.moved || !m.rect) return;
-    this._mqEndedAt = Date.now();          // 紧随其后的那一下 click 是框选的副产物，不当点选
-    const st = m.body.scrollTop || 0;
-    const rows = [];
-    for (const r of (m.listEl.findAll ? m.listEl.findAll('.kbwb-tagrow') : [])) {
-      let rr = null;
-      try { rr = r.getBoundingClientRect(); } catch (e) { rr = null; }
-      if (!rr) continue;
-      rows.push({
-        name: (r.dataset && r.dataset.tag) || '',
-        top: rr.top - m.top0 + st, bottom: rr.bottom - m.top0 + st,
-        left: rr.left - m.left0, right: rr.right - m.left0,
-      });
-    }
-    const hits = this.marqueeHits(rows, m.rect);
-    if (m.additive) {
-      if (!this.tagSel) this.tagSel = [];
-      for (const n of hits) if (this.tagSel.indexOf(n) < 0) this.tagSel.push(n);
-    } else {
-      this.tagSel = hits;
-    }
-    this.refreshCard('tags');
-  }
+  /* ---------- 标签框选 ----------
+     状态机在 TagMarqueeController（上方，重构 Phase 1b 抽出）。
+     marqueeHits / pickTagNotes 是无状态纯查询，留在本类；这里只留起手/移动/收尾薄委托，
+     pointerdown 监听与测试都按这些方法名调 view，签名不能变。 */
+  startTagMarquee(ev, c, listEl) { return this._tagMarquee.startTagMarquee(ev, c, listEl); }
+  moveTagMarquee(ev) { return this._tagMarquee.moveTagMarquee(ev); }
+  endTagMarquee() { return this._tagMarquee.endTagMarquee(); }
 
   async buildTagsCard(grid) {
     const c = this.card(grid, 'tags', null);
