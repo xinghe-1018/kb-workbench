@@ -856,44 +856,20 @@ function findTodoLine(text, line, expectText) {
 
 /* ================================================================ 视图 */
 
-class WorkbenchView extends ItemView {
-  constructor(leaf, plugin) {
-    super(leaf);
-    this.plugin = plugin;
-    this.searchSeq = 0;
-    this.searchText = '';
-    this.taskFilter = plugin.settings.taskFilter || 'open';
-    this.expanded = new Set();
-    this.rendering = false;
-    this.pendingRender = false;
+/* ---------- 面板最小尺寸（PaneMinController） ----------
+   侧栏分割线可以一路拖到很窄，整个工作台被挤到不可用（卡片挤成一坨、标题截断）。
+   用 min-width / min-height 兜底：min-* 优先于 Obsidian 分割器写的内联 width，
+   所以拖到地板就拖不动了，不需要监听分割线。
+   宽度目标：在侧栏里 = 那一条侧栏（.workspace-split.mod-left/right-split），
+             在主区域 = 自己这片叶子（.workspace-leaf，flex 子项认 min-width）。
+   高度目标：始终是这片叶子（上下分屏时才有效）。
+   重构 Phase 1a 从 WorkbenchView 抽出：状态（_min 系列、_pinned）归本类；
+   view 上只留薄委托 —— capturePaneMin、设置页诊断与测试都按原方法名调 view。
+   containerEl 一律从 view 现读：测试与真机都会换容器，构造时缓存就错了。 */
+class PaneMinController {
+  constructor(view) {
+    this.view = view;
   }
-
-  getViewType() { return VIEW_TYPE; }
-  getDisplayText() { return '知识库工作台'; }
-  getIcon() { return 'layout-dashboard'; }
-
-  async onOpen() {
-    this.containerEl.addClass('kbwb');
-    this.contentEl.empty();
-    // 光斑跟随：只改一张卡的两个 CSS 变量，rAF 节流
-    this.registerDomEvent(this.contentEl, 'pointermove', (ev) => this.spotMove(ev));
-    this.registerDomEvent(this.contentEl, 'pointerleave', () => this.spotLeave());
-    this.applyMinSize();
-    await this.render();
-  }
-
-  spotLeave() {
-    if (this.spotCard && this.spotCard.isConnected) this.spotCard.removeClass('is-spot');
-    this.spotCard = null;
-  }
-
-  /* ---------- 面板最小尺寸 ----------
-     侧栏分割线可以一路拖到很窄，整个工作台被挤到不可用（卡片挤成一坨、标题截断）。
-     用 min-width / min-height 兜底：min-* 优先于 Obsidian 分割器写的内联 width，
-     所以拖到地板就拖不动了，不需要监听分割线。
-     宽度目标：在侧栏里 = 那一条侧栏（.workspace-split.mod-left/right-split），
-               在主区域 = 自己这片叶子（.workspace-leaf，flex 子项认 min-width）。
-     高度目标：始终是这片叶子（上下分屏时才有效）。 */
 
   /**
    * containerEl 往上若干层的祖先链（给人看的），用来判断"到底哪一层才是分割器在改的元素"。
@@ -901,7 +877,7 @@ class WorkbenchView extends ItemView {
    */
   paneChainInfo(maxUp) {
     const out = [];
-    let n = this.containerEl;
+    let n = this.view.containerEl;
     let i = 0;
     const lim = maxUp || 7;
     while (n && i < lim) {
@@ -933,11 +909,11 @@ class WorkbenchView extends ItemView {
    * 所以"直接子元素"如果本身就是个 split（嵌套分屏），跳过它。
    */
   minTargetsFor(axis) {
-    const c = this.containerEl;
+    const c = this.view.containerEl;
     if (!c || typeof c.closest !== 'function') return [];
     const isSplit = (el) => !!el && typeof el.className === 'string' &&
       /(^|\s)workspace-split(\s|$)/.test(el.className);
-    const pick = this.plugin.settings.minPaneTarget || 'auto';
+    const pick = this.view.plugin.settings.minPaneTarget || 'auto';
     const one = {
       self: () => c,
       leaf: () => c.closest('.workspace-leaf'),
@@ -980,8 +956,8 @@ class WorkbenchView extends ItemView {
   /** 给链上每一层都写上 min-*；设 0 是移除属性而不是塞 0px */
   applyMinSize() {
     const t = this.paneMinTargets();
-    const w = clampInt(this.plugin.settings.minPaneWidth, 0, 2000, 300);
-    const h = clampInt(this.plugin.settings.minPaneHeight, 0, 2000, 220);
+    const w = clampInt(this.view.plugin.settings.minPaneWidth, 0, 2000, 300);
+    const h = clampInt(this.view.plugin.settings.minPaneHeight, 0, 2000, 220);
     this._minWEls = [];
     this._minHEls = [];
     for (const el of (t.wList || [])) {
@@ -1005,8 +981,8 @@ class WorkbenchView extends ItemView {
    * 钉的是"我们已经在管的那几层"，不新增目标，免得又猜错元素。
    */
   enforcePaneMin() {
-    const h = clampInt(this.plugin.settings.minPaneHeight, 0, 2000, 220);
-    const w = clampInt(this.plugin.settings.minPaneWidth, 0, 2000, 300);
+    const h = clampInt(this.view.plugin.settings.minPaneHeight, 0, 2000, 220);
+    const w = clampInt(this.view.plugin.settings.minPaneWidth, 0, 2000, 300);
     const els = [];
     for (const el of [].concat(this._minWEls || [], this._minHEls || [])) {
       if (el && els.indexOf(el) < 0) els.push(el);
@@ -1091,6 +1067,51 @@ class WorkbenchView extends ItemView {
     this._minWEl = null;
     this._minHEl = null;
   }
+}
+
+class WorkbenchView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.searchSeq = 0;
+    this.searchText = '';
+    this.taskFilter = plugin.settings.taskFilter || 'open';
+    this.expanded = new Set();
+    this.rendering = false;
+    this.pendingRender = false;
+    this._paneMin = new PaneMinController(this);
+  }
+
+  getViewType() { return VIEW_TYPE; }
+  getDisplayText() { return '知识库工作台'; }
+  getIcon() { return 'layout-dashboard'; }
+
+  async onOpen() {
+    this.containerEl.addClass('kbwb');
+    this.contentEl.empty();
+    // 光斑跟随：只改一张卡的两个 CSS 变量，rAF 节流
+    this.registerDomEvent(this.contentEl, 'pointermove', (ev) => this.spotMove(ev));
+    this.registerDomEvent(this.contentEl, 'pointerleave', () => this.spotLeave());
+    this.applyMinSize();
+    await this.render();
+  }
+
+  spotLeave() {
+    if (this.spotCard && this.spotCard.isConnected) this.spotCard.removeClass('is-spot');
+    this.spotCard = null;
+  }
+
+  /* ---------- 面板最小尺寸 ----------
+     实现与状态在 PaneMinController（上方，重构 Phase 1a 抽出）。
+     这里只留薄委托：capturePaneMin（plugin 层）、设置页诊断与测试都按这些方法名调 view，签名不能变。 */
+  paneChainInfo(maxUp) { return this._paneMin.paneChainInfo(maxUp); }
+  minTargetsFor(axis) { return this._paneMin.minTargetsFor(axis); }
+  minTargetFor(axis) { return this._paneMin.minTargetFor(axis); }
+  paneMinTargets() { return this._paneMin.paneMinTargets(); }
+  applyMinSize() { return this._paneMin.applyMinSize(); }
+  enforcePaneMin() { return this._paneMin.enforcePaneMin(); }
+  watchPaneMin() { return this._paneMin.watchPaneMin(); }
+  clearMinSize() { return this._paneMin.clearMinSize(); }
 
   spotMove(ev) {
     if (!this.plugin.settings.hoverFx) return;
