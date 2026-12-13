@@ -1704,17 +1704,19 @@ function eq(a, b, label) { ok(a === b, label, { actual: a, expected: b }); }
   calNewBtn().click();                        // 新建/已建列表改走卡片底部那个按钮
   await tick(12);
 
+  // 探针日跟着当前月走：原来写死 2026-11-20，月份一换 H1 断言就炸（2026-12-12 实发，日期定时炸弹）
+  const day20 = ymdOf(new Date(view.calCursor.y, view.calCursor.m, PD(20)));
   const m45 = stub.Modal.last;
   ok(!!m45 && m45.isOpen, '点空白日期先弹确认框（不直接建）');
   const in45 = m45.contentEl.findAll('.kbwb-input')[0];
-  in45.value = '2026-11-20 任务';
+  in45.value = day20 + ' 任务';
   in45.fire('keydown', { key: 'Enter' });
   await tick(20);
-  const created45 = contents.get('2026-11-20 任务.md');
+  const created45 = contents.get(day20 + ' 任务.md');
   ok(!!created45, '按确认后的标题建了笔记（模板找不到也不会失败，退回内置默认）', Array.from(contents.keys()).slice(-3));
   ok(created45.indexOf(KbWorkbenchPlugin.KBWB_GENERATED_MARK) >= 0,
     '成品里留着常驻指纹 KBWB:GENERATED（TASKS 标记会被任务填掉，不能当识别依据 —— 实测踩过）');
-  ok(/^# 2026-11-20 周./m.test(created45), '标题里是那一天 + 中文星期', created45.split('\n').filter((l) => l.startsWith('# '))[0]);
+  ok(new RegExp('^# ' + day20 + ' 周.', 'm').test(created45), '标题里是那一天 + 中文星期', created45.split('\n').filter((l) => l.startsWith('# '))[0]);
   ok(created45.indexOf('{{') < 0, '没有字面占位符残留');
   const taskLines45 = created45.split('\n').filter((l) => /^- \[[ x]\]/.test(l));
   ok(taskLines45.length >= 1, '任务被填成可勾的行', taskLines45.slice(0, 3));
@@ -1747,10 +1749,10 @@ function eq(a, b, label) { ok(a === b, label, { actual: a, expected: b }); }
   ok(m46 !== dm46 && m46.isOpen, '点「新增笔记」→ 进标题确认框');
   ok(/为 \d{4}-\d{2}-\d{2} 建立笔记/.test(m46.contentEl.find('.kbwb-modal-hint').textContent), '确认框里写清了是哪一天', m46.contentEl.find('.kbwb-modal-hint').textContent);
   const in46 = m46.contentEl.findAll('.kbwb-input')[0];
-  in46.value = '2026-11-20 复盘';
+  in46.value = key20 + ' 复盘';
   in46.fire('keydown', { key: 'Enter' });
   await tick(20);
-  ok(filesByPath.has(stub.normalizePath('2026-11-20 复盘.md')), '同一天下面建出了第二篇', Array.from(filesByPath.keys()).slice(-3));
+  ok(filesByPath.has(stub.normalizePath(key20 + ' 复盘.md')), '同一天下面建出了第二篇', Array.from(filesByPath.keys()).slice(-3));
   eq(plugin.dailyNotesFor(new Date(view.calCursor.y, view.calCursor.m, PD(20))).length, 2, '这天现在记着两篇');
   findCell(D20).click();
   await tick();
