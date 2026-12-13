@@ -1176,6 +1176,304 @@ class TagMarqueeController {
   }
 }
 
+/* ---------- 统一手势（GestureController） ----------
+   move：整场只写 transform（卡片 + 落点虚影），网格坐标一个字节都不碰 → 零重排；
+   resize：只改被拖那张的跨度，且只在吸附到下一档时写一次；
+   两者都按 rAF 批处理 —— 鼠标 125–1000Hz，逐事件写样式本身就是卡顿来源。
+   重构 Phase 1c 从 WorkbenchView 抽出：12 个手势方法 + 瞬态（_ptrMove/_ptrUp/_ptrLost/_scrollH）归本类；
+   共享态 gesture/ghost/nudgeEls/spotRaf/spotCard/narrowPane/pendingRender 仍归 view（渲染清理/光斑/测试直接读写），
+   本类经 this.view 访问；syncBoxes/isBusy 是读共享态的查询，留在 view。view 上留 6 个薄委托。
+   GRID_COLS/ROW_UNIT/MIN_W/MIN_H/resolveCopyPreview 是模块级符号，同文件内本类可直接引用。 */
+class GestureController {
+  constructor(view) {
+    this.view = view;
+  }
+
+  beginGesture(kind, ev, el, modId, slot, dir, handle) {
+    if (this.view.gesture) return;                    // 一次只允许一个手势
+    if (ev.button !== undefined && ev.button !== 0) return;
+    const grid = el.parentNode;
+    if (!grid) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const gr = grid.getBoundingClientRect();
+    // 起点坐标一律现读，不用 beginBind 闭包里那份 slot：
+    // 那是上一次渲染时的坐标。松手后若只写回 DOM 不重建（不闪的必要条件），
+    // 闭包值就停留在旧位置，下一次拖动会从旧位置起算 —— 用户看到的"回到原位"。
+    const cur = this.view.plugin.slotOf(modId) || slot;
+    const sc = this.scrollerEl();
+    const g = {
+      kind, dir: dir || 'xy', el, modId, grid, handle: handle || null, pointerId: ev.pointerId,
+      startX: ev.clientX, startY: ev.clientY, lastX: ev.clientX, lastY: ev.clientY,
+      // 滚动补偿：卡片是"内容坐标"里的东西，指针是"视口坐标"里的东西。
+      // 拖动途中滚轮一滚，只按指针算位移的话卡片会跟着内容滚走、离开光标，
+      // 落点行号也会算错 —— 所以位移要加上手势期间产生的滚动量。
+      scrollEl: sc,
+      scroll0: sc.scrollTop || 0, scroll1: sc.scrollTop || 0,
+      scrollL0: sc.scrollLeft || 0, scrollL1: sc.scrollLeft || 0,
+      col: cur.col, row: cur.row, w: cur.w, h: cur.h,
+      colW: Math.max(10, (gr.width || 1) / GRID_COLS),
+      tCol: cur.col, tRow: cur.row, curW: cur.w, curH: cur.h,
+      changed: false, frame: null,
+    };
+    this.view.gesture = g;
+    // 光斑跟随每帧要读一次 getBoundingClientRect（强制同步布局），手势期间先撤掉
+    if (this.view.spotRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.view.spotRaf);
+    this.view.spotRaf = 0;
+    if (this.view.spotCard && this.view.spotCard.isConnected) this.view.spotCard.removeClass('is-spot');
+    this.view.spotCard = null;
+
+    el.addClass(kind === 'move' ? 'is-dragging' : 'is-resizing');
+    this.view.contentEl.addClass('kbwb-grabbing');
+    this.view.contentEl.addClass('kbwb-grabbing-' + (kind === 'move' ? 'move' : (dir || 'xy')));
+    if (kind === 'move' && !this.view.narrowPane) {
+      // 虚影是网格的绝对定位子项（不进网格流）：换落点时不重排任何卡
+      this.view.ghost = grid.createDiv({ cls: 'kbwb-ghost' });
+      this.sizeGhost();
+      this.placeGhost();
+    }
+    // 指针捕获：松手时指针哪怕已经滑出窗口/滑到别的元素上，pointerup 也一定回到这里。
+    // 少了它，一次"在窗口外松手"就会让手势永远不结束，之后每次拖动都像回到原位。
+    if (handle && typeof handle.setPointerCapture === 'function' && ev.pointerId !== undefined) {
+      try { handle.setPointerCapture(ev.pointerId); } catch (e) { /* 忽略 */ }
+    }
+    this._ptrMove = (e2) => this.onGestureMove(e2);
+    this._ptrUp = () => this.onGestureEnd();
+    this._ptrLost = () => this.onGestureEnd();
+    // 滚动只记账，不读 rect：滚轮事件里读布局会把这次拖动重新拖回"每帧强制同步布局"
+    this._scrollH = () => {
+      const gg = this.view.gesture;
+      if (!gg || !gg.scrollEl) return;
+      gg.scroll1 = gg.scrollEl.scrollTop || 0;
+      gg.scrollL1 = gg.scrollEl.scrollLeft || 0;
+      this.scheduleGestureFrame();
+    };
+    document.addEventListener('pointermove', this._ptrMove);
+    document.addEventListener('pointerup', this._ptrUp);
+    document.addEventListener('pointercancel', this._ptrUp);
+    if (typeof sc.addEventListener === 'function') sc.addEventListener('scroll', this._scrollH, { passive: true });
+    if (handle && typeof handle.addEventListener === 'function') {
+      handle.addEventListener('lostpointercapture', this._ptrLost);
+    }
+  }
+
+  /**
+   * 真正的滚动容器：contentEl 滚不动就往上找。
+   * Obsidian 的主题/侧栏有时把 overflow 放在祖先上，只盯 contentEl 会
+   * 让滚动补偿静默失效（滚了但卡片不动 —— 就是用户报的那个现象）。
+   */
+  scrollerEl() {
+    const cands = [this.view.contentEl];
+    let el = this.view.contentEl;
+    while (el && el.parentElement) { el = el.parentElement; cands.push(el); }
+    for (const c of cands) {
+      if (c && c.scrollHeight > c.clientHeight + 1) return c;
+    }
+    return this.view.contentEl;
+  }
+
+  scheduleGestureFrame() {
+    const g = this.view.gesture;
+    if (!g || g.frame) return;                     // 已经排进本帧，坐标稍后统一取最新
+    g.frame = { on: true };
+    const run = () => {
+      if (!g.frame) return;
+      g.frame = null;
+      this.applyGestureFrame();
+    };
+    if (typeof requestAnimationFrame === 'function') g.rafId = requestAnimationFrame(run);
+    else run();
+  }
+
+  onGestureMove(ev) {
+    const g = this.view.gesture;
+    if (!g) return;
+    if (typeof ev.clientX === 'number') { g.lastX = ev.clientX; g.lastY = ev.clientY; }
+    this.scheduleGestureFrame();
+  }
+
+  /** 按 data-mod 找回当前挂在网格里的同名卡（整页重建后节点是新的） */
+  dragElFor(modId) {
+    const grid = this.view.contentEl.find ? this.view.contentEl.find('.kbwb-grid') : null;
+    if (!grid) return null;
+    for (const c of Array.prototype.slice.call(grid.children || [])) {
+      if (c.dataset && c.dataset.mod === modId) return c;
+    }
+    return null;
+  }
+
+  applyGestureFrame() {
+    const g = this.view.gesture;
+    if (!g) return;
+    if (!g.el.isConnected) {
+      // 拖动中途整页重建（库事件 / 60s 自动刷新）：正在拖的节点被换掉了。
+      // 不重新认领，这次拖动就悄悄什么都没发生 —— 用户看到的正是"回到原位"。
+      const next = this.dragElFor(g.modId);
+      if (!next) return;
+      g.el = next;
+      g.grid = next.parentNode || g.grid;
+      next.addClass(g.kind === 'move' ? 'is-dragging' : 'is-resizing');
+      if (g.kind === 'move' && !this.view.narrowPane && !this.view.ghost) {
+        this.view.ghost = g.grid.createDiv({ cls: 'kbwb-ghost' });
+        this.sizeGhost();
+      }
+      if (this.view.ghost) this.placeGhost();
+    }
+    const dx = (g.lastX - g.startX) + (g.scrollL1 - g.scrollL0);
+    const dy = (g.lastY - g.startY) + (g.scroll1 - g.scroll0);
+
+    if (g.kind === 'move') {
+      // 关键：过程只动 transform（整数 px），不碰 grid-column/grid-row → 不触发重排
+      g.el.style.transform = 'translate(' + Math.round(dx) + 'px, ' + Math.round(dy) + 'px)';
+      const c = Math.max(1, Math.min(GRID_COLS - g.w + 1, g.col + Math.round(dx / g.colW)));
+      const r = Math.max(1, g.row + Math.round(dy / ROW_UNIT));
+      if (c !== g.tCol || r !== g.tRow) {
+        g.tCol = c; g.tRow = r; g.changed = true;
+        this.placeGhost();
+        this.updateNudges();          // 落点变了才重算让位预演（纯数学 + 几个绝对定位框）
+      }
+      return;
+    }
+
+    let w = g.curW, h = g.curH;
+    if (g.dir === 'x' || g.dir === 'xy') {
+      w = Math.max(MIN_W, Math.min(GRID_COLS - g.col + 1, g.w + Math.round(dx / g.colW)));
+    }
+    if (g.dir === 'y' || g.dir === 'xy') {
+      h = Math.max(MIN_H, g.h + Math.round(dy / ROW_UNIT));
+    }
+    if (w === g.curW && h === g.curH) return;
+    g.curW = w; g.curH = h; g.changed = true;
+    // 缩放要看到真实尺寸，只能改跨度；每吸附一档才写一次，卡片自身有 inline-size 隔离
+    g.el.style.gridColumn = g.col + ' / span ' + w;
+    g.el.style.gridRow = g.row + ' / span ' + h;
+    this.updateNudges();              // 尺寸变一档 → 谁会被压小，当场画出来
+  }
+
+  /** 虚影大小整场不变（拖动不改尺寸），所以只写一次 */
+  sizeGhost() {
+    const g = this.view.gesture;
+    if (!this.view.ghost) return;
+    this.view.ghost.style.width = Math.max(8, Math.round(g.w * g.colW - 10)) + 'px';
+    this.view.ghost.style.height = Math.max(8, Math.round(g.h * ROW_UNIT - 10)) + 'px';
+  }
+
+  /** 落点虚影：绝对定位 + transform，不进网格流 → 换落点不引起任何重排 */
+  placeGhost() {
+    const g = this.view.gesture;
+    if (!g || !this.view.ghost) return;
+    const x = (g.tCol - 1) * g.colW + 5;
+    const y = (g.tRow - 1) * ROW_UNIT + 5;
+    this.view.ghost.style.transform = 'translate(' + Math.round(x) + 'px, ' + Math.round(y) + 'px)';
+  }
+
+  /**
+   * 手势途中的"让位预演"：会压住谁、谁会被压成多大，实时用虚线框画出来。
+   * 框是网格的绝对定位子项（和落点虚影一样），只写 transform/宽高 → 零重排。
+   * 拖动算新落点，缩放算新尺寸（位置不动）—— 用户报的"缩放时别人不让位"，
+   * 先得让他看见谁会让位。
+   */
+  updateNudges() {
+    const g = this.view.gesture;
+    if (!g || this.view.narrowPane) return;
+    if (g.kind !== 'move' && g.kind !== 'resize') return;
+    const grid = g.el.parentNode || g.grid;
+    if (!grid) return;
+    if (!this.view.nudgeEls) this.view.nudgeEls = [];
+    const box = g.kind === 'move'
+      ? { col: g.tCol, row: g.tRow }
+      : { col: g.col, row: g.row, w: g.curW, h: g.curH };
+    const preview = resolveCopyPreview(this.view.plugin.layoutList(), g.modId, box);
+    const pool = this.view.nudgeEls;
+    for (let i = 0; i < preview.length; i++) {
+      let el = pool[i];
+      if (!el) { el = grid.createDiv({ cls: 'kbwb-nudge' }); pool[i] = el; }
+      const p = preview[i];
+      el.dataset.for = p.id;
+      el.style.width = Math.max(8, Math.round(p.w * g.colW - 10)) + 'px';
+      el.style.height = Math.max(8, Math.round(p.h * ROW_UNIT - 10)) + 'px';
+      el.style.transform = 'translate(' + Math.round((p.col - 1) * g.colW + 5) + 'px, ' +
+        Math.round((p.row - 1) * ROW_UNIT + 5) + 'px)';
+    }
+    for (let i = preview.length; i < pool.length; i++) {
+      if (pool[i].parentNode) pool[i].parentNode.removeChild(pool[i]);
+    }
+    pool.length = preview.length;
+    g.preview = preview;
+  }
+
+  clearNudges() {
+    const pool = this.view.nudgeEls || [];
+    for (const el of pool) { if (el.parentNode) el.parentNode.removeChild(el); }
+    this.view.nudgeEls = [];
+  }
+
+  detachGesture() {
+    const g = this.view.gesture;
+    if (this._ptrMove) document.removeEventListener('pointermove', this._ptrMove);
+    if (this._ptrUp) {
+      document.removeEventListener('pointerup', this._ptrUp);
+      document.removeEventListener('pointercancel', this._ptrUp);
+    }
+    if (this._scrollH) {
+      const sc = (g && g.scrollEl) || this.view.contentEl;
+      if (sc && typeof sc.removeEventListener === 'function') sc.removeEventListener('scroll', this._scrollH);
+      this._scrollH = null;
+    }
+    if (g && g.handle) {
+      if (typeof g.handle.releasePointerCapture === 'function' && g.pointerId !== undefined) {
+        try { g.handle.releasePointerCapture(g.pointerId); } catch (e) { /* 忽略 */ }
+      }
+      if (this._ptrLost && typeof g.handle.removeEventListener === 'function') {
+        g.handle.removeEventListener('lostpointercapture', this._ptrLost);
+      }
+    }
+    this._ptrMove = this._ptrUp = this._ptrLost = null;
+  }
+
+  async onGestureEnd() {
+    const g = this.view.gesture;
+    if (!g) return;
+    if (g.frame && typeof cancelAnimationFrame === 'function' && g.rafId) cancelAnimationFrame(g.rafId);
+    g.frame = null;
+    this.detachGesture();
+    this.view.gesture = null;
+    this.view.contentEl.removeClass('kbwb-grabbing');
+    this.view.contentEl.removeClass('kbwb-grabbing-move', 'kbwb-grabbing-x', 'kbwb-grabbing-y', 'kbwb-grabbing-xy');
+    if (this.view.ghost && this.view.ghost.parentNode) this.view.ghost.parentNode.removeChild(this.view.ghost);
+    this.view.ghost = null;
+    this.clearNudges();
+    if (g.el.isConnected) g.el.removeClass('is-dragging', 'is-resizing');
+
+    if (!g.changed) {
+      if (g.el.isConnected) g.el.style.transform = '';
+      if (this.view.pendingRender) this.view.render();
+      return;
+    }
+
+    const move = g.kind === 'move';
+    if (g.el.isConnected) g.el.style.transform = '';
+    if (move) {
+      // 一次落盘：写坐标 + 消解重叠（分两次写会先落进"压住别人"的中间态）
+      // 被让位的卡不再弹 Notice / 不再高亮（用户：被压住的时候不用提醒）
+      await this.view.plugin.commitDrop(g.modId, { col: g.tCol, row: g.tRow });
+    } else {
+      // 缩放同样要"写尺寸 + 消解重叠"一次落盘：只 setBox 的话，放大那张会直接压在邻居身上
+      await this.view.plugin.commitResize(g.modId, { w: g.curW, h: g.curH });
+    }
+    // 松手只把新坐标写回现有 DOM：不 empty()、不重扫，
+    // 所以不会出现"闪回原位再跳过去"（那就是用户看到的"回到原位"）
+    if (this.view.narrowPane) {
+      if (move) await this.view.plugin.sortLayoutByPosition();
+      this.view.render();
+    } else if (!this.view.syncBoxes()) {
+      this.view.render();
+    }
+    if (this.view.pendingRender) this.view.render();
+  }
+}
+
 class WorkbenchView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -1188,6 +1486,7 @@ class WorkbenchView extends ItemView {
     this.pendingRender = false;
     this._paneMin = new PaneMinController(this);
     this._tagMarquee = new TagMarqueeController(this);
+    this._gesture = new GestureController(this);
   }
 
   getViewType() { return VIEW_TYPE; }
@@ -1474,293 +1773,16 @@ class WorkbenchView extends ItemView {
   }
 
   /* ---------- 统一手势 ----------
-     move：整场只写 transform（卡片 + 落点虚影），网格坐标一个字节都不碰 → 零重排；
-     resize：只改被拖那张的跨度，且只在吸附到下一档时写一次；
-     两者都按 rAF 批处理 —— 鼠标 125–1000Hz，逐事件写样式本身就是卡顿来源。 */
-
-  beginGesture(kind, ev, el, modId, slot, dir, handle) {
-    if (this.gesture) return;                    // 一次只允许一个手势
-    if (ev.button !== undefined && ev.button !== 0) return;
-    const grid = el.parentNode;
-    if (!grid) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    const gr = grid.getBoundingClientRect();
-    // 起点坐标一律现读，不用 beginBind 闭包里那份 slot：
-    // 那是上一次渲染时的坐标。松手后若只写回 DOM 不重建（不闪的必要条件），
-    // 闭包值就停留在旧位置，下一次拖动会从旧位置起算 —— 用户看到的"回到原位"。
-    const cur = this.plugin.slotOf(modId) || slot;
-    const sc = this.scrollerEl();
-    const g = {
-      kind, dir: dir || 'xy', el, modId, grid, handle: handle || null, pointerId: ev.pointerId,
-      startX: ev.clientX, startY: ev.clientY, lastX: ev.clientX, lastY: ev.clientY,
-      // 滚动补偿：卡片是"内容坐标"里的东西，指针是"视口坐标"里的东西。
-      // 拖动途中滚轮一滚，只按指针算位移的话卡片会跟着内容滚走、离开光标，
-      // 落点行号也会算错 —— 所以位移要加上手势期间产生的滚动量。
-      scrollEl: sc,
-      scroll0: sc.scrollTop || 0, scroll1: sc.scrollTop || 0,
-      scrollL0: sc.scrollLeft || 0, scrollL1: sc.scrollLeft || 0,
-      col: cur.col, row: cur.row, w: cur.w, h: cur.h,
-      colW: Math.max(10, (gr.width || 1) / GRID_COLS),
-      tCol: cur.col, tRow: cur.row, curW: cur.w, curH: cur.h,
-      changed: false, frame: null,
-    };
-    this.gesture = g;
-    // 光斑跟随每帧要读一次 getBoundingClientRect（强制同步布局），手势期间先撤掉
-    if (this.spotRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.spotRaf);
-    this.spotRaf = 0;
-    if (this.spotCard && this.spotCard.isConnected) this.spotCard.removeClass('is-spot');
-    this.spotCard = null;
-
-    el.addClass(kind === 'move' ? 'is-dragging' : 'is-resizing');
-    this.contentEl.addClass('kbwb-grabbing');
-    this.contentEl.addClass('kbwb-grabbing-' + (kind === 'move' ? 'move' : (dir || 'xy')));
-    if (kind === 'move' && !this.narrowPane) {
-      // 虚影是网格的绝对定位子项（不进网格流）：换落点时不重排任何卡
-      this.ghost = grid.createDiv({ cls: 'kbwb-ghost' });
-      this.sizeGhost();
-      this.placeGhost();
-    }
-    // 指针捕获：松手时指针哪怕已经滑出窗口/滑到别的元素上，pointerup 也一定回到这里。
-    // 少了它，一次"在窗口外松手"就会让手势永远不结束，之后每次拖动都像回到原位。
-    if (handle && typeof handle.setPointerCapture === 'function' && ev.pointerId !== undefined) {
-      try { handle.setPointerCapture(ev.pointerId); } catch (e) { /* 忽略 */ }
-    }
-    this._ptrMove = (e2) => this.onGestureMove(e2);
-    this._ptrUp = () => this.onGestureEnd();
-    this._ptrLost = () => this.onGestureEnd();
-    // 滚动只记账，不读 rect：滚轮事件里读布局会把这次拖动重新拖回"每帧强制同步布局"
-    this._scrollH = () => {
-      const gg = this.gesture;
-      if (!gg || !gg.scrollEl) return;
-      gg.scroll1 = gg.scrollEl.scrollTop || 0;
-      gg.scrollL1 = gg.scrollEl.scrollLeft || 0;
-      this.scheduleGestureFrame();
-    };
-    document.addEventListener('pointermove', this._ptrMove);
-    document.addEventListener('pointerup', this._ptrUp);
-    document.addEventListener('pointercancel', this._ptrUp);
-    if (typeof sc.addEventListener === 'function') sc.addEventListener('scroll', this._scrollH, { passive: true });
-    if (handle && typeof handle.addEventListener === 'function') {
-      handle.addEventListener('lostpointercapture', this._ptrLost);
-    }
-  }
-
-  /**
-   * 真正的滚动容器：contentEl 滚不动就往上找。
-   * Obsidian 的主题/侧栏有时把 overflow 放在祖先上，只盯 contentEl 会
-   * 让滚动补偿静默失效（滚了但卡片不动 —— 就是用户报的那个现象）。
-   */
-  scrollerEl() {
-    const cands = [this.contentEl];
-    let el = this.contentEl;
-    while (el && el.parentElement) { el = el.parentElement; cands.push(el); }
-    for (const c of cands) {
-      if (c && c.scrollHeight > c.clientHeight + 1) return c;
-    }
-    return this.contentEl;
-  }
-
-  scheduleGestureFrame() {
-    const g = this.gesture;
-    if (!g || g.frame) return;                     // 已经排进本帧，坐标稍后统一取最新
-    g.frame = { on: true };
-    const run = () => {
-      if (!g.frame) return;
-      g.frame = null;
-      this.applyGestureFrame();
-    };
-    if (typeof requestAnimationFrame === 'function') g.rafId = requestAnimationFrame(run);
-    else run();
-  }
-
-  onGestureMove(ev) {
-    const g = this.gesture;
-    if (!g) return;
-    if (typeof ev.clientX === 'number') { g.lastX = ev.clientX; g.lastY = ev.clientY; }
-    this.scheduleGestureFrame();
-  }
-
-  /** 按 data-mod 找回当前挂在网格里的同名卡（整页重建后节点是新的） */
-  dragElFor(modId) {
-    const grid = this.contentEl.find ? this.contentEl.find('.kbwb-grid') : null;
-    if (!grid) return null;
-    for (const c of Array.prototype.slice.call(grid.children || [])) {
-      if (c.dataset && c.dataset.mod === modId) return c;
-    }
-    return null;
-  }
-
-  applyGestureFrame() {
-    const g = this.gesture;
-    if (!g) return;
-    if (!g.el.isConnected) {
-      // 拖动中途整页重建（库事件 / 60s 自动刷新）：正在拖的节点被换掉了。
-      // 不重新认领，这次拖动就悄悄什么都没发生 —— 用户看到的正是"回到原位"。
-      const next = this.dragElFor(g.modId);
-      if (!next) return;
-      g.el = next;
-      g.grid = next.parentNode || g.grid;
-      next.addClass(g.kind === 'move' ? 'is-dragging' : 'is-resizing');
-      if (g.kind === 'move' && !this.narrowPane && !this.ghost) {
-        this.ghost = g.grid.createDiv({ cls: 'kbwb-ghost' });
-        this.sizeGhost();
-      }
-      if (this.ghost) this.placeGhost();
-    }
-    const dx = (g.lastX - g.startX) + (g.scrollL1 - g.scrollL0);
-    const dy = (g.lastY - g.startY) + (g.scroll1 - g.scroll0);
-
-    if (g.kind === 'move') {
-      // 关键：过程只动 transform（整数 px），不碰 grid-column/grid-row → 不触发重排
-      g.el.style.transform = 'translate(' + Math.round(dx) + 'px, ' + Math.round(dy) + 'px)';
-      const c = Math.max(1, Math.min(GRID_COLS - g.w + 1, g.col + Math.round(dx / g.colW)));
-      const r = Math.max(1, g.row + Math.round(dy / ROW_UNIT));
-      if (c !== g.tCol || r !== g.tRow) {
-        g.tCol = c; g.tRow = r; g.changed = true;
-        this.placeGhost();
-        this.updateNudges();          // 落点变了才重算让位预演（纯数学 + 几个绝对定位框）
-      }
-      return;
-    }
-
-    let w = g.curW, h = g.curH;
-    if (g.dir === 'x' || g.dir === 'xy') {
-      w = Math.max(MIN_W, Math.min(GRID_COLS - g.col + 1, g.w + Math.round(dx / g.colW)));
-    }
-    if (g.dir === 'y' || g.dir === 'xy') {
-      h = Math.max(MIN_H, g.h + Math.round(dy / ROW_UNIT));
-    }
-    if (w === g.curW && h === g.curH) return;
-    g.curW = w; g.curH = h; g.changed = true;
-    // 缩放要看到真实尺寸，只能改跨度；每吸附一档才写一次，卡片自身有 inline-size 隔离
-    g.el.style.gridColumn = g.col + ' / span ' + w;
-    g.el.style.gridRow = g.row + ' / span ' + h;
-    this.updateNudges();              // 尺寸变一档 → 谁会被压小，当场画出来
-  }
-
-  /** 虚影大小整场不变（拖动不改尺寸），所以只写一次 */
-  sizeGhost() {
-    const g = this.gesture;
-    if (!this.ghost) return;
-    this.ghost.style.width = Math.max(8, Math.round(g.w * g.colW - 10)) + 'px';
-    this.ghost.style.height = Math.max(8, Math.round(g.h * ROW_UNIT - 10)) + 'px';
-  }
-
-  /** 落点虚影：绝对定位 + transform，不进网格流 → 换落点不引起任何重排 */
-  placeGhost() {
-    const g = this.gesture;
-    if (!g || !this.ghost) return;
-    const x = (g.tCol - 1) * g.colW + 5;
-    const y = (g.tRow - 1) * ROW_UNIT + 5;
-    this.ghost.style.transform = 'translate(' + Math.round(x) + 'px, ' + Math.round(y) + 'px)';
-  }
-
-  /**
-   * 手势途中的"让位预演"：会压住谁、谁会被压成多大，实时用虚线框画出来。
-   * 框是网格的绝对定位子项（和落点虚影一样），只写 transform/宽高 → 零重排。
-   * 拖动算新落点，缩放算新尺寸（位置不动）—— 用户报的"缩放时别人不让位"，
-   * 先得让他看见谁会让位。
-   */
-  updateNudges() {
-    const g = this.gesture;
-    if (!g || this.narrowPane) return;
-    if (g.kind !== 'move' && g.kind !== 'resize') return;
-    const grid = g.el.parentNode || g.grid;
-    if (!grid) return;
-    if (!this.nudgeEls) this.nudgeEls = [];
-    const box = g.kind === 'move'
-      ? { col: g.tCol, row: g.tRow }
-      : { col: g.col, row: g.row, w: g.curW, h: g.curH };
-    const preview = resolveCopyPreview(this.plugin.layoutList(), g.modId, box);
-    const pool = this.nudgeEls;
-    for (let i = 0; i < preview.length; i++) {
-      let el = pool[i];
-      if (!el) { el = grid.createDiv({ cls: 'kbwb-nudge' }); pool[i] = el; }
-      const p = preview[i];
-      el.dataset.for = p.id;
-      el.style.width = Math.max(8, Math.round(p.w * g.colW - 10)) + 'px';
-      el.style.height = Math.max(8, Math.round(p.h * ROW_UNIT - 10)) + 'px';
-      el.style.transform = 'translate(' + Math.round((p.col - 1) * g.colW + 5) + 'px, ' +
-        Math.round((p.row - 1) * ROW_UNIT + 5) + 'px)';
-    }
-    for (let i = preview.length; i < pool.length; i++) {
-      if (pool[i].parentNode) pool[i].parentNode.removeChild(pool[i]);
-    }
-    pool.length = preview.length;
-    g.preview = preview;
-  }
-
-  clearNudges() {
-    const pool = this.nudgeEls || [];
-    for (const el of pool) { if (el.parentNode) el.parentNode.removeChild(el); }
-    this.nudgeEls = [];
-  }
-
-  detachGesture() {
-    const g = this.gesture;
-    if (this._ptrMove) document.removeEventListener('pointermove', this._ptrMove);
-    if (this._ptrUp) {
-      document.removeEventListener('pointerup', this._ptrUp);
-      document.removeEventListener('pointercancel', this._ptrUp);
-    }
-    if (this._scrollH) {
-      const sc = (g && g.scrollEl) || this.contentEl;
-      if (sc && typeof sc.removeEventListener === 'function') sc.removeEventListener('scroll', this._scrollH);
-      this._scrollH = null;
-    }
-    if (g && g.handle) {
-      if (typeof g.handle.releasePointerCapture === 'function' && g.pointerId !== undefined) {
-        try { g.handle.releasePointerCapture(g.pointerId); } catch (e) { /* 忽略 */ }
-      }
-      if (this._ptrLost && typeof g.handle.removeEventListener === 'function') {
-        g.handle.removeEventListener('lostpointercapture', this._ptrLost);
-      }
-    }
-    this._ptrMove = this._ptrUp = this._ptrLost = null;
-  }
-
-  async onGestureEnd() {
-    const g = this.gesture;
-    if (!g) return;
-    if (g.frame && typeof cancelAnimationFrame === 'function' && g.rafId) cancelAnimationFrame(g.rafId);
-    g.frame = null;
-    this.detachGesture();
-    this.gesture = null;
-    this.contentEl.removeClass('kbwb-grabbing');
-    this.contentEl.removeClass('kbwb-grabbing-move', 'kbwb-grabbing-x', 'kbwb-grabbing-y', 'kbwb-grabbing-xy');
-    if (this.ghost && this.ghost.parentNode) this.ghost.parentNode.removeChild(this.ghost);
-    this.ghost = null;
-    this.clearNudges();
-    if (g.el.isConnected) g.el.removeClass('is-dragging', 'is-resizing');
-
-    if (!g.changed) {
-      if (g.el.isConnected) g.el.style.transform = '';
-      if (this.pendingRender) this.render();
-      return;
-    }
-
-    const move = g.kind === 'move';
-    if (g.el.isConnected) g.el.style.transform = '';
-    if (move) {
-      // 一次落盘：写坐标 + 消解重叠（分两次写会先落进"压住别人"的中间态）
-      // 被让位的卡不再弹 Notice / 不再高亮（用户：被压住的时候不用提醒）
-      await this.plugin.commitDrop(g.modId, { col: g.tCol, row: g.tRow });
-    } else {
-      // 缩放同样要"写尺寸 + 消解重叠"一次落盘：只 setBox 的话，放大那张会直接压在邻居身上
-      await this.plugin.commitResize(g.modId, { w: g.curW, h: g.curH });
-    }
-    // 松手只把新坐标写回现有 DOM：不 empty()、不重扫，
-    // 所以不会出现"闪回原位再跳过去"（那就是用户看到的"回到原位"）
-    if (this.narrowPane) {
-      if (move) await this.plugin.sortLayoutByPosition();
-      this.render();
-    } else if (!this.syncBoxes()) {
-      this.render();
-    }
-    if (this.pendingRender) this.render();
-  }
+     实现与瞬态在 GestureController（上方，重构 Phase 1c 抽出）。
+     共享态 gesture/ghost/nudgeEls 等仍归 view，渲染清理与测试直接读写；syncBoxes/isBusy 留在本类。
+     这里只留薄委托：beginBind、渲染清理（render 开头）与测试都按这些方法名调 view，签名不能变。
+     onGestureEnd 是 async，委托必须 return 那个 promise（测试 await 它）。 */
+  beginGesture(kind, ev, el, modId, slot, dir, handle) { return this._gesture.beginGesture(kind, ev, el, modId, slot, dir, handle); }
+  scrollerEl() { return this._gesture.scrollerEl(); }
+  onGestureMove(ev) { return this._gesture.onGestureMove(ev); }
+  async onGestureEnd() { return this._gesture.onGestureEnd(); }
+  detachGesture() { return this._gesture.detachGesture(); }
+  clearNudges() { return this._gesture.clearNudges(); }
 
   /** 只把 layout 里的坐标写回已存在的卡片 DOM。结构对不上（刚隐藏/恢复）返回 false */
   syncBoxes() {
