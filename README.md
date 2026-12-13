@@ -62,7 +62,7 @@ KBWB_VAULT=/path/to/your/vault node test/render-harness.js
 KBWB_VAULT=/path/to/your/vault node test/bench.js
 ```
 
-当前：**324 项行为断言 + 708 项渲染断言全绿**。`KBWB_VAULT` 指向任意真实笔记库（测试只在临时副本上写）。
+当前：**324 项行为断言 + 717 项渲染断言全绿**（渲染层含 `[58]` 手势守卫组：拖动/缩放中调 `render()` 只置 `pendingRender`、不换容器内容）。`KBWB_VAULT` 指向任意真实笔记库（测试只在临时副本上写）。
 
 ## 设计取舍
 

@@ -2514,6 +2514,34 @@ function eq(a, b, label) { ok(a === b, label, { actual: a, expected: b }); }
     'e) 勾掉一条后 title 的计数跟着变（不是写死的）', cellOf(String(day57)).getAttr('title'));
   plugin.dailyNotes = {}; plugin._dailyIndex = null; plugin.coreConfig = null;
 
+  console.log('\n[58] 手势进行中调 render：只置 pendingRender，容器内容不动（Phase 3 证伪暴露）');
+  /* 证伪暴露的问题：render 收进 RenderScheduler 后，若丢掉「手势中不重建」的两道守卫，
+     拖卡途中任何一次自动刷新都会把正在拖的节点换掉 —— 松手写回旧坐标，就是用户看到的"回到原位"。
+     这里把两道守卫的源码形状 + 可观察行为一起钉住。 */
+  await plugin.resetLayout();
+  await tick();
+  const cardsG58 = root.findAll('.kbwb-card');
+  const nodeG58 = cardsG58[0];
+  const childCountG58 = root.children.length;
+  view.gesture = { kind: 'move' };           // 只置状态，不开始真手势（真手势的逐帧语义在 [21] 里测）
+  await view.render();
+  eq(view.pendingRender, true, 'a) 手势中调 render 立即返回，只置 pendingRender');
+  eq(root.findAll('.kbwb-card').length, cardsG58.length, 'a) 卡数不变', root.findAll('.kbwb-card').length);
+  ok(root.findAll('.kbwb-card')[0] === nodeG58, 'a) 第一张卡还是原来那个节点（容器内容没被换掉）');
+  eq(root.children.length, childCountG58, 'a) 容器子节点数不变（没有半截换入）');
+  view.gesture = null;
+  await view.render();
+  await tick();
+  ok(view.pendingRender === false, 'b) 手势结束后 render 正常跑完，pendingRender 归零');
+  eq(root.findAll('.kbwb-card').length, 14, 'b) 14 张卡齐全', root.findAll('.kbwb-card').length);
+  const mainSrc58 = require('fs').readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  ok(/if \(this\.view\.gesture\) \{ this\.view\.pendingRender = true; return; \}/.test(mainSrc58),
+    'c) render 开头有「手势中只置 pendingRender 就返回」的守卫');
+  ok(/if \(this\.view\.gesture\) \{ this\.view\.pendingRender = true; break; \}/.test(mainSrc58),
+    'c) 构建循环里有「await 期间开始手势就 break 不换入」的守卫');
+  ok(/if \(this\.view\.pendingRender\) this\.view\.render\(\);/.test(mainSrc58),
+    'c) 手势结束路径会消费 pendingRender 补一次渲染');
+
   console.log('\n----------------------------------------');
   console.log(pass + ' passed, ' + fail + ' failed');
   process.exit(fail === 0 ? 0 : 1);
