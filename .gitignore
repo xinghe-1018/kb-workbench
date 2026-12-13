@@ -17,6 +17,9 @@ data.json
 node_modules/
 *.log
 
+# 本地架构分析工作台（archify 产物，不公开）
+.archify/
+
 # 开发期探针脚本（含本机绝对路径）
 test/probe-*.js
 test/scan-*.js
