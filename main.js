@@ -5361,6 +5361,24 @@ class WorkbenchSettingTab extends PluginSettingTab {
 
     const save = debounce(async () => { await this.plugin.saveSettings(); this.plugin.refreshViews(false); }, 350, true);
 
+    this.renderBehaviorSettings(containerEl, save);
+
+    this.renderFontSettings(containerEl);
+
+    this.renderMinSizeSettings(containerEl);
+
+    this.renderPaneMinSettings(containerEl);
+
+    this.renderModuleLayoutSettings(containerEl);
+
+    this.renderMaintenanceSettings(containerEl, save);
+
+    this.renderQuickButtons(containerEl, save);
+
+    this.renderCommandList(containerEl);
+  }
+
+  renderBehaviorSettings(containerEl, save) {
     new Setting(containerEl).setName('最近编辑条数').setDesc('「最近 · 编辑」列表最多显示几篇')
       .addText((t) => t.setPlaceholder('8').setValue(String(this.plugin.settings.recentCount))
         .onChange((v) => { this.plugin.settings.recentCount = clampInt(v, 1, 50, 8); save(); }));
@@ -5453,7 +5471,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.refreshViews(false);
       }));
+  }
 
+  renderFontSettings(containerEl) {
     containerEl.createEl('h3', { text: '字体' });
     containerEl.createEl('p', { cls: 'kbwb-note', text: '候选族名都在本机 Chromium 里实测命中（MiSans-Regular、Noto Sans SC、JetBrains Mono 这类命中失败，故未列入）。' });
 
@@ -5489,7 +5509,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
           this.plugin.relocateView();
         });
       });
+  }
 
+  renderMinSizeSettings(containerEl) {
     const minNum = (name, desc, key, max) => new Setting(containerEl).setName(name).setDesc(desc)
       .addText((t) => {
         t.setPlaceholder('0 = 不限制').setValue(String(this.plugin.settings[key] || 0))
@@ -5502,7 +5524,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
       });
     minNum('面板最小宽度', '拖分割线比这更窄时不再继续缩，避免工作台被挤到不可用。侧栏 300px 以下本来就会退化成单列，所以 300 是个合适的地板。', 'minPaneWidth', 2000);
     minNum('面板最小高度', '主区域上下分屏时，工作台不会被压到比这更矮。', 'minPaneHeight', 2000);
+  }
 
+  renderPaneMinSettings(containerEl) {
     new Setting(containerEl).setName('用现在的尺寸当基准').setDesc('按你此刻面板的实际大小设地板：先摆成你满意的尺寸，再点下面的按钮。量的是真正被限制的那个元素（侧栏 / 分屏里的 tabs）。')
       .addButton((b) => {
         b.setButtonText('取当前高度').onClick(() => {
@@ -5558,7 +5582,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName('检测面板层级').setDesc('上面那行「最小尺寸现在施加在…」就是当前生效的元素。')
       .addButton((b) => { b.setButtonText('重新检测').onClick(() => paintChain()); });
     paintChain();
+  }
 
+  renderModuleLayoutSettings(containerEl) {
     containerEl.createEl('h3', { text: '模块画板' });
     containerEl.createEl('p', {
       cls: 'kbwb-note',
@@ -5610,7 +5636,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
       });
     };
     paintMods();
+  }
 
+  renderMaintenanceSettings(containerEl, save) {
     new Setting(containerEl).setName('自动刷新间隔（秒）').setDesc('0 = 关闭。笔记增删改会即时刷新，这个定时器主要重算统计')
       .addText((t) => t.setPlaceholder('60').setValue(String(this.plugin.settings.autoRefresh))
         .onChange((v) => { this.plugin.settings.autoRefresh = clampInt(v, 0, 3600, 60); save(); new Notice('自动刷新间隔要重载插件（或重启 Obsidian）后才生效'); }));
@@ -5625,7 +5653,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
           new Notice('已清空打开历史与收藏');
         });
       });
+  }
 
+  renderQuickButtons(containerEl, save) {
     containerEl.createEl('h3', { text: '快捷新建按钮' });
     containerEl.createEl('p', { cls: 'kbwb-note', text: '每项 = 按钮名 + 保存文件夹 + 模板路径（都是库内相对路径）。勾选「日期前缀」会把按钮名后面接上时间戳当标题。' });
     const wrap = containerEl.createDiv({ cls: 'kbwb-qbwrap' });
@@ -5665,7 +5695,9 @@ class WorkbenchSettingTab extends PluginSettingTab {
       });
     };
     paint();
+  }
 
+  renderCommandList(containerEl) {
     containerEl.createEl('h3', { text: '命令一览' });
     const cmds = containerEl.createEl('ul', { cls: 'kbwb-cmds' });
     for (const t of [
