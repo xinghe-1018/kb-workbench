@@ -479,6 +479,12 @@
   inset: 0;
   z-index: 0;
   pointer-events: none;
+  /* 光斑只画到卡片下缘之上就淡出：日历卡底部有一条不透明的 sticky 底栏
+     （z-index:2），光斑如果照到那里会被它切出一块比卡片更暗的矩形（用户报的"黑框"）。
+     用 mask 让光斑在底栏区域之前自然淡到透明 —— 底栏与卡片同色，接缝消失，
+     光斑也不用盖到文字上。 */
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 52%, transparent 74%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 52%, transparent 74%);
   /* 注意：var(--mx/--my) 必须写在真正使用它的属性里，
   不能塞进祖先上声明的自定义属性，否则会在祖先处就回退成默认值 */
   background: radial-gradient(
@@ -2467,6 +2473,8 @@
   z-index: 2;
   flex-shrink: 0;
   padding-top: 6px;
+  /* 底色保持不透明（要盖住滚上来的内容）；不透明底栏把卡片悬停光斑
+     切成一块更暗的矩形，这个由 .kbwb-card::before 提到内容之上解决 */
   background: var(--background-primary);
   border-top: 1px solid var(--kbwb-hair);
 }
