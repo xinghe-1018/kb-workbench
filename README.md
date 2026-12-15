@@ -15,7 +15,7 @@
 
 社区市场尚未上架。产物就是三个文件：`main.js`、`manifest.json`、`styles.css`，三种取法任选：
 
-- **npm**：`npm pack kb-workbench` 得到 `kb-workbench-1.0.33.tgz`，解包后拷三个文件（`npm i kb-workbench` 也行，文件在 `node_modules/kb-workbench/`）
+- **npm**：`npm pack kb-workbench` 得到 `kb-workbench-1.0.34.tgz`，解包后拷三个文件（`npm i kb-workbench` 也行，文件在 `node_modules/kb-workbench/`）
 - **GitHub Release**：<https://github.com/xinghe-1018/kb-workbench/releases> —— 每个版本都挂了三件套附件
 - **源码**：`git clone https://github.com/xinghe-1018/kb-workbench.git`
 
