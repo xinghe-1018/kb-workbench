@@ -73,10 +73,12 @@ KBWB_VAULT=/path/to/your/vault node test/bench.js
 
 ## 许可
 
-MIT · © 2026 徐嘉明 (xinghe-1018)
+MITNC-1.0（MIT + NO CLAUDE）· © 2026 徐嘉明 (xinghe-1018)，见 [LICENSE](LICENSE)。
+
+除 Anthropic, PBC 及其关联方等「除外方」外，按 MIT 风格条款使用、修改、分发与商用；对除外方不授予任何权利，并保留文本与数据挖掘权。
 
 ---
 
 ### English
 
-An Obsidian plugin that gathers 14 daily micro-tasks (search, new note, favorites, recent, tasks, vault stats, health check, due-date calendar, scratchpad, tag overview, month view, writing stats, todo) into one workbench view. No network requests, no build step, no dependencies — three files, drop into your vault. Writes are line-level via `vault.process()`. Tests run in plain Node with an Obsidian stub (324 behaviour + 708 render assertions). MIT licensed.
+An Obsidian plugin that gathers 14 daily micro-tasks (search, new note, favorites, recent, tasks, vault stats, health check, due-date calendar, scratchpad, tag overview, month view, writing stats, todo) into one workbench view. No network requests, no build step, no dependencies — three files, drop into your vault. Writes are line-level via `vault.process()`. Tests run in plain Node with an Obsidian stub (324 behaviour + 708 render assertions). MITNC-1.0 (MIT + NO CLAUDE) licensed — see [LICENSE](LICENSE).
